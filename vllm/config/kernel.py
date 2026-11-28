@@ -509,6 +509,11 @@ class KernelConfig:
     precedence over `linear_backend`; for example,
     `{"nvfp4_w4a16": "humming"}`."""
 
+    unquantized_linear_backend: LinearBackend = "auto"
+    """Backend override for unquantized linear layers only, decoupled from
+    ``linear_backend`` (which also drives the quantized kernel selector).
+    "auto" (default) falls back to ``linear_backend``."""
+
     rdna_hybrid_w4a16_prefill_dequant: RDNAHybridW4A16PrefillDequantMode = "disable"
     """Cache a dense dequantized copy of each weight for the RDNA hybrid W4A16
     linear kernel's prefill GEMM. Applies only on gfx11/gfx12 RDNA GPUs, where
@@ -544,7 +549,7 @@ class KernelConfig:
         validate_moe_backend(value)
         return value
 
-    @field_validator("linear_backend", mode="before")
+    @field_validator("linear_backend", "unquantized_linear_backend", mode="before")
     @classmethod
     def _normalize_linear_backend(cls, value: Any) -> Any:
         if isinstance(value, str):
