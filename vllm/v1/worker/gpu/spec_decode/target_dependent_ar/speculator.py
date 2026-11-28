@@ -246,6 +246,22 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             )
         self.on_prefill_end(num_reqs)
 
+        num_draft_steps = num_speculative_tokens
+        confidence_stop = None
+        stop = self.confidence_stop
+        if stop is not None and not (dummy_run or is_profile):
+            if input_batch.has_structured_output_reqs:
+                # Grammar masks cover every scheduled draft, so draft them all.
+                stop.fixed_round(input_batch.idx_mapping_np, num_draft_steps)
+            elif num_reqs > 1:
+                # Past one request the per-step wait does not pay off.
+                num_draft_steps = stop.fallback_depth
+                stop.fixed_round(input_batch.idx_mapping_np, num_draft_steps)
+            else:
+                confidence_stop = stop
+                stop.begin_round(int(input_batch.idx_mapping_np[0]))
+                stop.step_launched()
+
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:
                 self.draft_tokens[:num_reqs].fill_(-1)
@@ -264,7 +280,8 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             dp_sync_state,
             input_batch.seq_lens_cpu_upper_bound,
             is_profile,
-            num_speculative_tokens,
+            num_draft_steps,
+            confidence_stop=confidence_stop,
         )
 
         return self.draft_tokens[:num_reqs]

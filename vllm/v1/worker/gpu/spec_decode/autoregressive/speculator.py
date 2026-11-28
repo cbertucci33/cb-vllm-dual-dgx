@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import abstractmethod
+from functools import partial
 from typing import Any
 
 import torch
@@ -15,6 +16,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
     SpeculatorCudaGraphManager,
 )
+from vllm.v1.worker.gpu.spec_decode.confidence_stop import DraftConfidenceStop
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -97,7 +99,8 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         return None
 
     def _configure_decode_metadata_update(self) -> None:
-        if self.num_speculative_steps == 1:
+        # Confidence stopping needs a separate graph for each draft step.
+        if self.num_speculative_steps == 1 or self.confidence_stop is not None:
             self.supports_decode_metadata_update = False
             return
         super()._configure_decode_metadata_update()
@@ -174,6 +177,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         seq_lens_cpu_upper_bound: torch.Tensor,
         is_profile: bool,
         num_speculative_steps: int,
+        confidence_stop: DraftConfidenceStop | None = None,
     ) -> None:
         decode_batch_sync, num_batch_tokens = None, num_reqs
         if dp_sync_state is not None:
@@ -212,7 +216,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         multi_step_decode_fn = (
             self._run_fused_multi_step_decode
             if self.supports_decode_metadata_update
-            else self._multi_step_decode
+            else partial(self._multi_step_decode, confidence_stop=confidence_stop)
         )
         multi_step_decode_fn(
             num_reqs,
@@ -232,6 +236,7 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         seq_lens_cpu_upper_bound: torch.Tensor,
         num_speculative_steps: int,
+        confidence_stop: DraftConfidenceStop | None = None,
     ) -> None:
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
@@ -258,6 +263,10 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                     step=step,
                 )
 
+            # Wait only after building this step's metadata.
+            if confidence_stop is not None and not confidence_stop.should_continue():
+                return
+
             self.current_draft_step.fill_(step)
             if batch_desc.cg_mode == CUDAGraphMode.FULL:
                 assert self.decode_cudagraph_manager is not None
@@ -272,6 +281,11 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
                     batch_desc.cg_mode,
                     num_speculative_steps,
                 )
+            if confidence_stop is not None:
+                confidence_stop.step_launched()
+
+        if confidence_stop is not None:
+            confidence_stop.end_round()
 
     def _run_fused_multi_step_decode(
         self,
