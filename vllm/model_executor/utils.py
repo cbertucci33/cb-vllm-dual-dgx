@@ -114,7 +114,10 @@ def copy_weight_(dst: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
         flat = src.reshape(-1).view(torch.uint8)
         flat[:: mmap.PAGESIZE].sum()
         flat[-1:].sum()
-    return dst.copy_(src)
+    # Preserve upstream mmap prefaulting before routing scoped checkpoint I/O.
+    from vllm.model_executor.weight_transfer import copy_weight
+
+    return copy_weight(dst, src)
 
 
 def _extent(t: torch.Tensor) -> int:

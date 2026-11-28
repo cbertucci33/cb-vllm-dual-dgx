@@ -34,6 +34,8 @@ class LoadConfig:
       back to the pytorch bin format if safetensors format is not available.
     - "pt" will load the weights in the pytorch bin format.
     - "safetensors" will load the weights in the safetensors format.
+    - "b12x" loads Flash Next safetensors directly into CUDA parameter slices
+      on Spark using FlashInfer's B12X reader; PLE tables retain mmap loading.
     - "instanttensor" will load the Safetensors weights on CUDA devices using
       InstantTensor, which enables distributed loading with pipelined prefetching
       and fast direct I/O.

@@ -475,6 +475,10 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
     ) -> torch.Tensor | None:
         return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
 
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        return _remap_mtp_weight_name(name) is None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names():
             for name, weight in weights:

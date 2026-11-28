@@ -45,6 +45,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     resolve_mm_encoder_only_lm_prefixes,
     safetensors_weights_iterator,
 )
+from vllm.model_executor.weight_transfer import finish_weight_transfers
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import list_filtered_repo_files
 
@@ -571,6 +572,7 @@ class DefaultModelLoader(BaseModelLoader):
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+        finish_weight_transfers()
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(
