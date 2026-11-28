@@ -44,6 +44,7 @@ from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     OnlineAcceptanceEstimator,
 )
+from vllm.v1.worker.gpu.spec_decode.confidence_stop import DraftConfidenceStop
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.utils import (
     AttentionGroup,
@@ -166,6 +167,7 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    confidence_stop: DraftConfidenceStop | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         assert vllm_config.speculative_config is not None
@@ -275,6 +277,18 @@ class DraftModelSpeculator(BaseSpeculator):
                 self.num_speculative_steps,
                 watermark_config.deduplicate_contexts,
                 watermark_config.deduplicate_contexts_max_history,
+            )
+
+        threshold = self.speculative_config.draft_confidence_threshold
+        if threshold is not None:
+            fallback_depth = self.speculative_config.draft_confidence_fallback_depth
+            assert fallback_depth is not None
+            self.confidence_stop = DraftConfidenceStop(
+                threshold,
+                fallback_depth,
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                device,
             )
 
         self.supports_mm_inputs = False
@@ -623,6 +637,9 @@ class DraftModelSpeculator(BaseSpeculator):
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)
+        if self.confidence_stop is not None:
+            # Before sampling, which may scale the logits in place.
+            self.confidence_stop.update(logits, draft_step)
         if draft_logits is not None and self.draft_watermarker is not None:
             sampled = self.draft_watermarker.sample(
                 logits,
