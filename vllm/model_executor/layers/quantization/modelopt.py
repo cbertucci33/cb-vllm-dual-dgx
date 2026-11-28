@@ -2121,6 +2121,7 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
         self.nvfp4_config = nvfp4_config
         self.w4a16_nvfp4_config = w4a16_nvfp4_config
         self.mxfp8_config = mxfp8_config
+        self._csf_state: Any = None
 
         block_sizes = {
             int(layer_info.get("group_size", 128))
@@ -2390,6 +2391,21 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             f"{sorted(entries, key=str)}."
         )
 
+    def _resolve_weight_scale_encoding(self, prefix: str) -> str | None:
+        for candidate in self._quantized_layer_prefix_candidates(prefix):
+            if candidate in self.quantized_layers:
+                return self.quantized_layers[candidate].get("weight_scale_encoding")
+            encodings = {
+                recipe.get("weight_scale_encoding")
+                for name, recipe in self.quantized_layers.items()
+                if name.startswith(candidate + ".")
+            }
+            if len(encodings) > 1:
+                raise ValueError(f"Mixed weight scale encodings within {prefix}")
+            if encodings:
+                return encodings.pop()
+        return None
+
     @staticmethod
     def _quantized_layer_prefix_candidates(prefix: str) -> tuple[str, ...]:
         candidates = [prefix]
@@ -2456,6 +2472,21 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
             ):
                 raise ValueError(_NVFP4_EMBEDDING_TIED)
             return ModelOptNvFp4EmbeddingMethod()
+
+        if (
+            isinstance(layer, RoutedExperts)
+            and envs.VLLM_CSF_RESIDENT
+            and self._resolve_weight_scale_encoding(prefix) == "csf"
+        ):
+            from .nvfp4_csf import Nvfp4CsfMoEMethod, Nvfp4CsfState
+
+            if self._csf_state is None:
+                self._csf_state = Nvfp4CsfState()
+            return Nvfp4CsfMoEMethod(
+                layer.moe_config,
+                self._csf_state,
+                use_a16=quant_algo == "W4A16_NVFP4",
+            )
 
         if isinstance(layer, (LinearBase, ParallelLMHead)):
             # Per-prefix algo -> its sub-config, then the generic linear method.
