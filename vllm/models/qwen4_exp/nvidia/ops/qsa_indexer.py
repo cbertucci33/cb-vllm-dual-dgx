@@ -600,12 +600,14 @@ def _topk(
     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
         return
+    # cooperative_topk fails at launch on SM12x (DGX Spark). Keep it on SM90
+    # exactly, matching eugr spark-vllm-docker patch_vllm_sm120_cooperative_topk.
+    device_capability = current_platform.get_device_capability()
     cooperative_supported = (
         logits.shape[0] <= 64
         and logits.stride(0) % 4 == 0
-        and current_platform.has_device_capability(90)
-        and not current_platform.is_device_capability_family(110)
-        and not current_platform.is_device_capability_family(120)
+        and device_capability is not None
+        and device_capability.to_int() == 90
     )
     # Explicit persistent forces it for decode; prefill keeps the chain.
     use_cooperative_topk = cooperative_supported and (
