@@ -46,6 +46,8 @@ def share_target_lm_head(
     target_lm_head: nn.Module | None,
     quantization: Literal["fp8", "nvfp4"] | None,
     can_share: bool = True,
+    *,
+    defer_quantization: bool = False,
 ) -> nn.Module | None:
     """Install the target lm_head, or its quantized copy, on a drafter that
     shares it. Returns the installed head, or None if the drafter keeps its own.
@@ -68,7 +70,7 @@ def share_target_lm_head(
             )
         return None
     head = target_lm_head
-    if quantization is not None:
+    if quantization is not None and not defer_quantization:
         head = quantized_lm_head_copy(target_lm_head, quantization)
     if draft_lm_head is not None:
         del draft_model.lm_head
@@ -146,6 +148,8 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
         eagle_model,
         get_target_lm_head(target_model, target_language_model),
         speculative_config.draft_lm_head_quantization,
+        # Sparse vocabulary loading quantizes only the selected rows.
+        defer_quantization=speculative_config.draft_token_map is not None,
     )
     if draft_head is not None:
         # MTP layers route logits through layer.shared_head.head, not
@@ -158,6 +162,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
                 if sh is not None and hasattr(sh, "head"):
                     del sh.head
                     sh.head = draft_head
+
+    # Only now does the drafter hold the lm_head it drafts with.
+    if speculative_config.draft_token_map is not None:
+        from vllm.model_executor.layers.draft_vocab import load_draft_token_map
+
+        load_draft_token_map(eagle_model, vllm_config)
 
     # MTP shares topk_indices_buffer with the target model. We update
     # every module in the draft that holds a buffer reference so that
