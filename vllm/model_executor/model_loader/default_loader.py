@@ -13,6 +13,7 @@ import torch
 from torch import nn
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
+import vllm.envs as envs
 from vllm.config import ModelConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
@@ -407,10 +408,11 @@ class DefaultModelLoader(BaseModelLoader):
         if self.counter_before_loading_weights == 0.0:
             self.counter_before_loading_weights = time.perf_counter()
         # Apply the prefix.
-        return (
-            (source.prefix + name, tensor)
-            for (name, tensor) in decode_csf_scale_streams(weights_iterator)
-        )
+        weights: Iterable[tuple[str, torch.Tensor]] = weights_iterator
+        if not envs.VLLM_CSF_RESIDENT:
+            # Backends without compressed-scale support read decoded scales.
+            weights = decode_csf_scale_streams(weights)
+        return ((source.prefix + name, tensor) for (name, tensor) in weights)
 
     def get_all_weights(
         self,

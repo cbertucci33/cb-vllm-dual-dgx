@@ -110,6 +110,7 @@ from vllm.utils.mem_utils import (
     MemorySnapshot,
     format_gib,
     memory_profiling,
+    trim_host_heap,
 )
 from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
 from vllm.utils.vmm_driver import vmm_unavailable_reason
@@ -658,6 +659,9 @@ class Worker(WorkerBase):
             self._external_weight_charges.track(),
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+
+        if envs.VLLM_TRIM_HOST_HEAP_AFTER_LOAD:
+            trim_host_heap()
 
         if self._external_weight_charges.fallback_bytes:
             self.requested_memory = self._resolve_requested_memory()

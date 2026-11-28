@@ -231,6 +231,11 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
+    VLLM_CSF_RESIDENT: bool = False
+    VLLM_TRIM_HOST_HEAP_AFTER_LOAD: bool = True
+    VLLM_B12X_ACTIVATION_MODE_A16_M: int = 0
+    VLLM_B12X_MOE_FP4_LAYER_MAX_INPUT_SCALE: str = "0"
+    VLLM_B12X_CSF_SCALE_PREFETCH: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
     VLLM_USE_LOCALITY_DOMAINS: bool = False
     VLLM_MOE_LOCALIZE_BACKFILL: bool = False
@@ -1794,6 +1799,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # layers as W8A16). Otherwise such fallbacks are allowed with a warning.
     "VLLM_STRICT_QUANT_SCHEME": lambda: bool(
         int(os.getenv("VLLM_STRICT_QUANT_SCHEME", "0"))
+    ),
+    # Keep CSF-compressed NVFP4 expert scales compressed in GPU memory and serve
+    # those experts through b12x, instead of decoding the scales at load.
+    "VLLM_CSF_RESIDENT": lambda: bool(int(os.getenv("VLLM_CSF_RESIDENT", "0"))),
+    # Return freed host heap to the OS after model load, before KV sizing.
+    "VLLM_TRIM_HOST_HEAP_AFTER_LOAD": lambda: bool(
+        int(os.getenv("VLLM_TRIM_HOST_HEAP_AFTER_LOAD", "1"))
+    ),
+    # Force NVFP4 MoE A16 at M <= cutoff; zero disables the cutoff.
+    "VLLM_B12X_ACTIVATION_MODE_A16_M": lambda: int(
+        os.getenv("VLLM_B12X_ACTIVATION_MODE_A16_M", "0")
+    ),
+    # Use one input scale per MoE layer for the selected projections.
+    "VLLM_B12X_MOE_FP4_LAYER_MAX_INPUT_SCALE": env_with_choices(
+        "VLLM_B12X_MOE_FP4_LAYER_MAX_INPUT_SCALE",
+        "0",
+        ["0", "1", "all", "w13", "w2"],
+    ),
+    # Expand the next CSF layer's expert scales on a side stream.
+    "VLLM_B12X_CSF_SCALE_PREFETCH": lambda: bool(
+        int(os.getenv("VLLM_B12X_CSF_SCALE_PREFETCH", "1"))
     ),
     # Allow use of FlashInfer MxInt4 MoE kernels for fused moe ops.
     "VLLM_USE_FLASHINFER_MOE_INT4": lambda: bool(

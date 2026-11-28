@@ -1086,7 +1086,15 @@ class RoutedExperts(PluggableLayer):
                     param_name = self.shared_expert_online_loader.redirect_param_name(
                         param_name, shard_id, expert_id
                     )
-                param = getattr(self, param_name, None)
+                try:
+                    # Nested names (CSF scale planes) live on submodules.
+                    param = (
+                        self.get_parameter(param_name)
+                        if "." in param_name
+                        else getattr(self, param_name, None)
+                    )
+                except AttributeError:
+                    param = None
                 if param is None:
                     if param_name.endswith(("w13_bias", "w2_bias")):
                         continue
