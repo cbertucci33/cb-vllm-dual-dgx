@@ -276,6 +276,11 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        import os as _os
+
+        if _os.environ.get("HY4_DFLY_EAGER_DRAFT") == "1":
+            self.cudagraph_manager = None
+            return
         query_width = self.num_query_per_req
         max_reqs = min(self.max_num_reqs, self.max_num_tokens // query_width)
         if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL:

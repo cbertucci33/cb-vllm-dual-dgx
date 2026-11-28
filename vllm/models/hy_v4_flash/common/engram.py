@@ -4,6 +4,10 @@
 
 from collections.abc import Iterable
 
+import mmap
+import os
+import time
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -315,6 +319,236 @@ class FlashEmbedding(nn.Module):
         return self._uva_weight, self._uva_scale
 
 
+def _maps_entry(ptr: int) -> tuple[str, int]:
+    """Return the file path and byte offset backing `ptr`, from /proc/self/maps."""
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split(maxsplit=5)
+            low, high = (int(bound, 16) for bound in fields[0].split("-"))
+            if low <= ptr < high:
+                path = fields[5].rstrip("\n") if len(fields) > 5 else ""
+                return path, ptr - low + int(fields[2], 16)
+    return "", 0
+
+
+class FlashEmbeddingDisk(FlashEmbedding):
+    """Engram rows served from the checkpoint shard files.
+
+    No table is allocated. The loader hands over mmap-backed tensors; this class
+    records their file and offset, drops the views and reads the rows a forward
+    touches with preads into pinned host staging. The Triton lookup then sees a
+    dense staging table and row indices local to it.
+    """
+
+    def __init__(self, sizes, dim, dtype=None):
+        super().__init__(sizes, dim, None, False)
+        self.fp8 = dtype == torch.float8_e4m3fn
+        self._weight_view = None
+        self._scale_view = None
+        self._source = None
+        self._scale_source = None
+        self._fds: dict[str, int] = {}
+        self._verified = False
+        self._bound = False
+        logger.info(
+            "Flash Engram disk table: %d rows x %d, dtype=%s",
+            self.vocab_end - self.vocab_start,
+            dim,
+            dtype,
+        )
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded = set()
+        for name, value in weights:
+            if name == "embedding.weight":
+                if tuple(value.shape) != (self.num_embeddings, self.dim):
+                    raise ValueError(
+                        f"Invalid Engram table: {tuple(value.shape)}/{value.dtype}"
+                    )
+                if value.dtype not in (torch.bfloat16, torch.float8_e4m3fn):
+                    raise ValueError(f"Invalid Engram table dtype: {value.dtype}")
+                self.fp8 = value.dtype == torch.float8_e4m3fn
+                self._weight_view = value
+            elif name == "embedding.weight_scale_inv":
+                if tuple(value.shape) != (self.num_embeddings,):
+                    raise ValueError(
+                        f"Invalid Engram scales: {tuple(value.shape)}/{value.dtype}"
+                    )
+                self._scale_view = value
+            else:
+                raise ValueError(f"Unknown Flash Engram embedding weight: {name}")
+            loaded.add(name)
+        return loaded
+
+    def _bind(self, view: torch.Tensor, row_bytes: int, skip_rows: int):
+        if view is None:
+            raise ValueError("Engram disk table has no file-backed tensor")
+        path, offset = _maps_entry(view.data_ptr())
+        if not path or not os.path.isfile(path):
+            raise ValueError(
+                f"Engram table is not a file-backed view ({path or 'anonymous'})"
+            )
+        if path not in self._fds:
+            self._fds[path] = os.open(path, os.O_RDONLY)
+        return (self._fds[path], offset + skip_rows * row_bytes, row_bytes)
+
+    def _ensure_bound(self) -> None:
+        if self._bound:
+            return
+        self._source = self._bind(
+            self._weight_view, self.dim * (1 if self.fp8 else 2), self.vocab_start
+        )
+        if self.fp8:
+            self._scale_source = self._bind(self._scale_view, 2, self.vocab_start)
+        self._weight_view = None
+        self._scale_view = None
+        self._bound = True
+
+    # A span read only pays off when the rows cover a fair part of it; past
+    # these limits the wasted bytes cost more than the syscalls saved.
+    _SPAN_MAX_BYTES = 128 << 20
+    _SPAN_WASTE = 8
+    _DEBUG = bool(os.environ.get("HY4_ENGRAM_DEBUG"))
+
+    def _read(self, source, uids: torch.Tensor, out: torch.Tensor) -> None:
+        fd, base, row_bytes = source
+        if uids.numel() == 0:
+            return
+        # uids arrive as int32 hash values, sometimes on the device; a shard
+        # byte offset exceeds 2**31 well before the vocab ends, so bring them
+        # to the host and widen before multiplying. Everything below is host
+        # arithmetic: a per-row device sync costs more than the read itself.
+        host = uids.cpu()
+        offsets = base + (host.to(torch.int64) - self.vocab_start) * row_bytes
+        rows = out.numpy()
+        count = offsets.numel()
+        if int(offsets.min()) < 0:
+            index = int(offsets.argmin())
+            raise ValueError(
+                f"Engram row offset is negative: {int(offsets[index])} for uid "
+                f"{int(host[index])} (base={base}, row_bytes={row_bytes}, "
+                f"vocab_start={self.vocab_start}, vocab_end={self.vocab_end})"
+            )
+
+        page = mmap.PAGESIZE
+        first = offsets // page
+        last = (offsets + row_bytes - 1) // page
+        run = torch.ones_like(first, dtype=torch.bool)
+        run[1:] = first[1:] > last[:-1] + 1
+        for lo, hi in zip(first[run].tolist(), last[run].tolist()):
+            os.posix_fadvise(fd, lo * page, (hi - lo + 1) * page, os.POSIX_FADV_WILLNEED)
+
+        started = time.perf_counter()
+        begin = int(offsets[0])
+        span = int(offsets[-1]) + row_bytes - begin
+        needed = count * row_bytes
+        if span <= self._SPAN_MAX_BYTES and span <= needed * self._SPAN_WASTE:
+            # Dense enough to be one slice: read it once and gather the rows
+            # out. Uids are sorted, so every offset is a whole row in.
+            data = os.pread(fd, span, begin)
+            if len(data) != span:
+                raise ValueError(
+                    f"Engram shard truncated at offset {begin}: {len(data)}/{span}"
+                )
+            block = np.frombuffer(data, dtype=np.uint8).reshape(-1, row_bytes)
+            picks = ((offsets - begin) // row_bytes).numpy()
+            rows[:] = block[picks]
+            path = "span"
+            reads = 1
+        else:
+            # Sparse: rows are scattered across the whole shard, so the only
+            # reads available are one per run of consecutive rows. A single
+            # prompt touches tens of thousands of them and each pread costs
+            # ~9 us, which is seconds of serial waiting; issue them from a
+            # pool instead, since pread releases the interpreter.
+            # Everything the workers touch is numpy: a torch scalar read per
+            # row costs microseconds and turns GIL contention into the
+            # bottleneck once these run in parallel.
+            flat = offsets.numpy()
+            jumps = np.flatnonzero(np.diff(flat) != row_bytes)
+            starts = np.concatenate((np.zeros(1, dtype=np.int64), jumps + 1))
+            stops = np.concatenate((jumps, np.array([count - 1], dtype=np.int64)))
+            self._read_runs(fd, flat, row_bytes, rows, starts, stops)
+            path = "runs"
+            reads = len(starts)
+        if self._DEBUG and not self._verified and count > 1000:
+            # Prove the batched path moved the right bytes: re-read a spread of
+            # rows on their own and compare.
+            self._verified = True
+            picks = torch.linspace(0, count - 1, 32).to(torch.int64).tolist()
+            bad = [
+                index
+                for index in picks
+                if os.pread(fd, row_bytes, int(offsets[index])) != rows[index].tobytes()
+            ]
+            logger.info(
+                "engram read self-check: %d/%d rows match single reads%s",
+                len(picks) - len(bad),
+                len(picks),
+                "" if not bad else f", mismatched {bad}",
+            )
+        if self._DEBUG:
+            logger.info(
+                "engram read: rows=%d span=%d needed=%d reads=%d path=%s %.2f ms",
+                count,
+                span,
+                needed,
+                reads,
+                path,
+                (time.perf_counter() - started) * 1e3,
+            )
+
+    def _read_runs(self, fd, offsets, row_bytes, rows, starts, stops):
+        """Read every run of consecutive rows in one call each."""
+        begin = int(starts[0])
+        for run in range(len(starts)):
+            stop = int(stops[run])
+            wide = (stop - begin + 1) * row_bytes
+            offset = int(offsets[begin])
+            data = os.pread(fd, wide, offset)
+            if len(data) != wide:
+                raise ValueError(
+                    f"Engram shard truncated at offset {offset}: {len(data)}/{wide}"
+                )
+            rows[begin : stop + 1] = np.frombuffer(data, dtype=np.uint8).reshape(
+                stop - begin + 1, row_bytes
+            )
+            begin = stop + 1
+
+    def stage(self, hashes: torch.Tensor):
+        """Read the rows these hashes name into pinned staging.
+
+        Returns (table, scales, mapped_ids, count): a dense [count + 1, dim]
+        table (the last row is zeros for invalid hashes), per-row FP8 scales or
+        None, ids remapped to [0, count] and the count to use as vocab_end.
+        """
+        self._ensure_bound()
+        flat = hashes.flatten()
+        valid = (flat >= self.vocab_start) & (flat < self.vocab_end)
+        uids = torch.unique(flat[valid])
+        count = int(uids.numel())
+        row_bytes = self._source[2]
+        weight_bytes = torch.zeros(
+            (count + 1, row_bytes), dtype=torch.uint8, pin_memory=True
+        )
+        if count:
+            self._read(self._source, uids, weight_bytes[:count])
+        device = hashes.device
+        weight = weight_bytes.to(device, non_blocking=True)
+        weight = weight.view(torch.float8_e4m3fn if self.fp8 else torch.bfloat16)
+        table = weight.view(count + 1, self.dim)
+        scales = None
+        if self.fp8:
+            scale_bytes = torch.zeros((count + 1, 2), dtype=torch.uint8, pin_memory=True)
+            if count:
+                self._read(self._scale_source, uids, scale_bytes[:count])
+            scales = scale_bytes.to(device, non_blocking=True).view(torch.bfloat16).view(count + 1)
+        mapped = torch.full_like(flat, count)
+        if count:
+            mapped[valid] = torch.searchsorted(uids, flat[valid]).to(mapped.dtype)
+        return table, scales, mapped.view_as(hashes), count
+
+
 class FlashEngram(nn.Module):
     # Checkpoint (family, leaf) -> stacked parameter holding it, one row per
     # hyper-connection stream (keys first, then the value) or hash head.
@@ -336,23 +570,25 @@ class FlashEngram(nn.Module):
         index = layout.layer_ids.index(layer_id)
         sizes = [p for order in layout.primes[index] for p in order]
         storage = vllm_config.engram_config
-        if (
-            storage.disk_offload
-            or storage.embedding_across_dp
-            or storage.dp_shared_memory
-        ):
+        if storage.embedding_across_dp or storage.dp_shared_memory:
             raise ValueError(
                 "Flash Engram requires private DP replicas with TP-local tables; "
-                "DP sharing, cross-DP sharding and disk offload are unsupported"
+                "DP sharing and cross-DP sharding are unsupported"
             )
         dtype = None
         if loads_dummy_weights(vllm_config):
             dtype = (
                 torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
             )
-        self.multi_head_embedding = FlashEmbedding(
-            sizes, layout.head_dim, dtype, storage.cpu_offload
-        )
+        self.disk_offload = bool(storage.disk_offload)
+        if self.disk_offload:
+            self.multi_head_embedding = FlashEmbeddingDisk(
+                sizes, layout.head_dim, dtype
+            )
+        else:
+            self.multi_head_embedding = FlashEmbedding(
+                sizes, layout.head_dim, dtype, storage.cpu_offload
+            )
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         local = self.multi_head_embedding
         local_heads = local.head_end - local.head_start
@@ -428,18 +664,36 @@ class FlashEngram(nn.Module):
         parameter.copy_(value)
         return target, index
 
+    @eager_break_during_capture
+    def _stage_rows(self, local, hashes):
+        """Read this step's rows; a disk read cannot live inside a graph."""
+        return local.stage(hashes[:, local.head_start : local.head_end])
+
+    @eager_break_during_capture
     def forward(self, hidden, hashes):
         local = self.multi_head_embedding
-        table, scales = local.tables()
-        x = lookup_norm(
-            table,
-            scales,
-            hashes[:, local.head_start : local.head_end],
-            local.vocab_start,
-            local.vocab_end,
-            self.lookup_norm_weight,
-            hidden.dtype,
-        )
+        if self.disk_offload:
+            table, scales, ids, vocab_end = self._stage_rows(local, hashes)
+            x = lookup_norm(
+                table,
+                scales,
+                ids,
+                0,
+                vocab_end,
+                self.lookup_norm_weight,
+                hidden.dtype,
+            )
+        else:
+            table, scales = local.tables()
+            x = lookup_norm(
+                table,
+                scales,
+                hashes[:, local.head_start : local.head_end],
+                local.vocab_start,
+                local.vocab_end,
+                self.lookup_norm_weight,
+                hidden.dtype,
+            )
         proj = F.linear(x, self.proj_weight.flatten(0, 1), self.proj_bias.flatten())
         if local.tp_size > 1:
             proj = tensor_model_parallel_all_reduce(proj)
