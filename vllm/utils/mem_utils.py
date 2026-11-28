@@ -44,6 +44,41 @@ def get_max_shared_memory_bytes(gpu: int = 0) -> int:
     return int(max_shared_mem)
 
 
+def trim_host_heap() -> int:
+    """Return freed host heap to the OS before KV cache sizing.
+
+    Load-time staging (CSF scale planes, decoded scales) leaves freed glibc
+    arenas resident. On unified-memory GPUs that RSS counts against the KV
+    cache budget.
+
+    Returns:
+        Resident bytes released, or 0 when not on glibc/Linux.
+
+    """
+    import ctypes
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        return 0
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+    except OSError:
+        return 0
+    if not hasattr(libc, "malloc_trim"):
+        return 0
+    process = psutil.Process()
+    before = process.memory_info().rss
+    gc.collect()
+    libc.malloc_trim(0)
+    freed = max(before - process.memory_info().rss, 0)
+    logger.info_once(
+        "Trimmed host heap after model load: released %s GiB",
+        format_gib(freed),
+        scope="local",
+    )
+    return freed
+
+
 _UMA_PRESSURE_THRESHOLD = 0.8
 _UMA_MIN_RELEASE_BYTES = 512 * MiB_bytes
 
