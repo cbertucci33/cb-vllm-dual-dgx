@@ -542,6 +542,9 @@ class SpeculativeConfig:
     O(2 * tp_size) per token. Only applies to greedy draft selection in
     non-tree speculation."""
 
+    draft_token_map_static_rows: int | None = Field(default=None, ge=1)
+    """Draft from the first N vocabulary rows using NVFP4 or checkpoint weights."""
+
     draft_token_map: str | None = None
     """Path to a list of target token ids that the drafter may propose
     (FR-Spec). The drafter's shared lm_head is restricted to these rows, which
@@ -1564,7 +1567,12 @@ class SpeculativeConfig:
                 )
         config_cls.apply_options(self)
 
-        if self.draft_token_map is None and self.draft_token_map_dynamic_rows > 0:
+        if self.draft_token_map_static_rows is not None:
+            if self.draft_token_map is not None:
+                raise ValueError("Choose draft_token_map or draft_token_map_static_rows.")
+            if self.method != "mtp" or self.draft_lm_head_quantization == "fp8":
+                raise ValueError("draft_token_map_static_rows requires MTP and NVFP4 or checkpoint rows.")
+        elif self.draft_token_map is None and self.draft_token_map_dynamic_rows > 0:
             raise ValueError("draft_token_map_dynamic_rows requires draft_token_map.")
 
         if self.draft_token_map is not None and self.method != "mtp":

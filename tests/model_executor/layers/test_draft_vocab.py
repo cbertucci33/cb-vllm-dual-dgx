@@ -178,6 +178,7 @@ def test_quantized_listed_rows_follow_target_head(
     vllm_config = SimpleNamespace(
         speculative_config=SimpleNamespace(
             draft_token_map=str(token_map),
+            draft_token_map_static_rows=None,
             draft_token_map_dynamic_rows=0,
             draft_lm_head_quantization=quantization,
         ),

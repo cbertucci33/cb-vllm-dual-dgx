@@ -48,6 +48,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.triton_utils import tl, triton
+from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer_gemv_bf16_fp4_gather
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 if TYPE_CHECKING:
@@ -490,6 +492,60 @@ def draft_ids_to_target(
     return draft_ids + draft_id_to_target_id[draft_ids]
 
 
+def _first_rows(
+    head: ParallelLMHead, weights: dict[str, torch.Tensor], num_rows: int
+) -> ParallelLMHead:
+    """The first `num_rows` rows of a quantized lm_head as their own lm_head,
+    loaded from `weights`, the tensors `head` loaded before its kernel repacked
+    them."""
+    device = head.weight.device
+    with set_default_torch_dtype(head.params_dtype), torch.device(device):
+        rows = ParallelLMHead(
+            num_rows,
+            head.embedding_dim,
+            params_dtype=head.params_dtype,
+            quant_config=head.quant_config,
+            prefix=head.prefix,
+            disable_tp=True,
+        )
+    params = dict(rows.named_parameters())
+    for name, weight in weights.items():
+        if (param := params.get(name)) is None:
+            # Skipped by the head's loader too, e.g. a weight-only input_scale.
+            continue
+        output_dim = getattr(param, "output_dim", None)
+        if output_dim == 0 and getattr(param, "packed_dim", None) != 0:
+            weight = weight[:num_rows]
+        elif output_dim is not None:
+            raise ValueError(
+                f"draft_token_map cannot take rows of lm_head.{name} for "
+                f"{type(rows.quant_method).__name__}."
+            )
+        param.weight_loader(param, weight.to(device))
+    rows.quant_method.process_weights_after_loading(rows)
+    return rows
+
+
+def _modelopt_nvfp4(
+    weights: dict[str, torch.Tensor], hidden_size: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """`(packed, block_scales, global_scale)` of a ModelOpt NVFP4 lm_head."""
+    packed = weights.get("weight")
+    scales = weights.get("weight_scale")
+    global_scale = weights.get("weight_scale_2")
+    if (
+        packed is None
+        or scales is None
+        or global_scale is None
+        or packed.dtype != torch.uint8
+        or packed.shape[1] * 2 != hidden_size
+        or scales.dtype != torch.float8_e4m3fn
+        or scales.shape[1] * _NVFP4_GROUP != hidden_size
+    ):
+        return None
+    return packed, scales, global_scale.float().reshape(1)
+
+
 class DraftVocab:
     """Draft logits over a subset of the target vocabulary.
 
@@ -528,12 +584,16 @@ class DraftVocab:
         # Set by load_token_map.
         self.token_ids: torch.Tensor | None = None
         self.rows: _Rows | ParallelLMHead | None = None
+        self.checkpoint_nvfp4 = None
+        self.num_static_rows = 0
         self.num_dynamic_rows = 0
 
     def compute_logits(
         self, lm_head: VocabParallelEmbedding, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         """Target-vocabulary logits, `-inf` outside the draft vocabulary."""
+        if self.num_static_rows:
+            return self._static_row_logits(hidden_states)
         if self.token_ids is not None:
             listed, picked = self._token_map_logits(hidden_states)
             if picked is not None:
@@ -553,6 +613,8 @@ class DraftVocab:
         self, lm_head: VocabParallelEmbedding, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         """Greedy target token ids without materializing full logits."""
+        if self.num_static_rows:
+            return self._static_row_logits(hidden_states).argmax(dim=-1)
         if self.token_ids is not None:
             listed, picked = self._token_map_logits(hidden_states)
             listed_max, listed_col = listed.max(dim=-1)
@@ -799,16 +861,199 @@ class DraftVocab:
         return logits, (picked, picks)
 
 
+    def load_static_rows(
+        self, lm_head: VocabParallelEmbedding, static_rows: int, dynamic_rows: int
+    ) -> None:
+        """Draft from the first `static_rows` rows of `lm_head`, plus
+        `dynamic_rows` rows picked per draft token. The rows are an NVFP4 copy,
+        or the checkpoint rows of a quantized `lm_head`. The target keeps
+        verifying with the full `lm_head`."""
+        head = getattr(lm_head, "base_layer", lm_head)
+        if not isinstance(head, VocabParallelEmbedding):
+            raise ValueError(f"draft_token_map does not support {type(head).__name__}.")
+        lp = self.logits_processor
+        loaded, self.head_weights = self.head_weights, {}
+        quantized = not isinstance(head.quant_method, _UNQUANTIZED)
+        dtype = head.params_dtype if quantized else head.weight.dtype
+        if (
+            self.draft_id_to_target_id is not None
+            or getattr(head, "bias", None) is not None
+            or dtype not in (torch.float16, torch.bfloat16)
+            or lp.head_dtype not in (None, dtype)
+            or lp.scale != 1.0
+            or lp.soft_cap is not None
+        ):
+            raise ValueError(
+                "draft_token_map needs an fp16/bf16 full-vocabulary lm_head "
+                "without bias, logit scaling or soft capping, run in its dtype."
+            )
+        if quantized and not (loaded and isinstance(head, ParallelLMHead)):
+            raise ValueError(
+                "draft_token_map needs the loaded tensors of a quantized lm_head; "
+                "the drafter must pass its weights through "
+                "DraftVocab.keep_head_weights."
+            )
+        if head.tp_size > 1:
+            raise ValueError("draft_token_map does not support tensor parallelism.")
+        nvfp4 = _modelopt_nvfp4(loaded, head.embedding_dim) if quantized else None
+        if dynamic_rows and not (
+            dtype == torch.bfloat16
+            and (nvfp4 is not None or not quantized)
+            and current_platform.is_device_capability_family(120)
+            and has_flashinfer_gemv_bf16_fp4_gather()
+        ):
+            raise ValueError(
+                "draft_token_map_dynamic_rows needs a bf16 unquantized or "
+                "ModelOpt NVFP4 lm_head, an SM12x GPU and FlashInfer's "
+                "gemv_bf16_fp4_gather."
+            )
+        vocab_size = head.org_vocab_size
+        static_rows = min(static_rows, vocab_size)
+        if dynamic_rows > vocab_size - static_rows:
+            raise ValueError(
+                "draft_token_map_dynamic_rows must be at most "
+                f"{vocab_size - static_rows}, got {dynamic_rows}."
+            )
+        from vllm.model_executor.layers.quantization.online.lm_head import (
+            quantized_lm_head_copy,
+        )
+
+        self.head = head
+        self.num_static_rows = static_rows
+        self.num_dynamic_rows = dynamic_rows
+        self.quantized = quantized
+        if quantized:
+            self.static_head = _first_rows(head, loaded, static_rows)
+            if nvfp4 is not None and dynamic_rows:
+                packed, scales, global_scale = nvfp4
+                device = head.weight.device
+                self.checkpoint_nvfp4 = (
+                    packed.to(device),
+                    scales.to(device),
+                    global_scale.to(device),
+                )
+        else:
+            self.static_head = quantized_lm_head_copy(head, "nvfp4", num_rows=static_rows)
+        if dynamic_rows:
+            self._build_dynamic()
+        logger.info(
+            "Draft vocabulary: first %d of %d tokens plus %d dynamic rows per "
+            "draft token, %s.",
+            static_rows,
+            vocab_size,
+            dynamic_rows,
+            type(self.static_head.quant_method).__name__ if quantized else "NVFP4",
+        )
+
+    def _build_dynamic(self) -> None:
+        """NVFP4 rows outside the static ones, and their FP8 scorer: the rows
+        projected on the top right singular vectors of the lm_head (the top
+        eigenvectors of `W^T W`), so `(x @ basis) @ scorer[i]` approximates the
+        logit of row `i`."""
+        from vllm.model_executor.layers.quantization.online.lm_head import (
+            _quantize_nvfp4,
+        )
+
+        n, vocab_size = self.num_static_rows, self.head.org_vocab_size
+        if self.checkpoint_nvfp4 is None:
+            weight = self.head.weight[:vocab_size]
+            packed, scales, global_scale = _quantize_nvfp4(weight[n:])
+            self.nvfp4 = (packed, scales, global_scale.reshape(1))
+
+            def rows_of(start: int, stop: int) -> torch.Tensor:
+                return weight[start:stop]
+        else:
+            packed, scales, global_scale = self.checkpoint_nvfp4
+            self.nvfp4 = (packed[n:], scales[n:], global_scale)
+
+            def rows_of(start: int, stop: int) -> torch.Tensor:
+                return dequantize_to_dtype(
+                    packed[start:stop],
+                    scales[start:stop],
+                    global_scale,
+                    torch.bfloat16,
+                    _NVFP4_GROUP,
+                    swizzle=False,
+                )
+
+        def blocks(start: int) -> Iterator[torch.Tensor]:
+            for i in range(start, vocab_size, _CHUNK):
+                yield rows_of(i, min(i + _CHUNK, vocab_size)).float()
+
+        hidden_size = self.head.embedding_dim
+        gram = torch.zeros(
+            hidden_size, hidden_size, dtype=torch.float32, device=packed.device
+        )
+        for block in blocks(0):
+            gram.addmm_(block.t(), block)
+        basis = torch.linalg.eigh(gram).eigenvectors[:, -_DYNAMIC_RANK:].flip(-1)
+        del gram
+        self.basis = basis.to(torch.bfloat16).contiguous()
+        scores = torch.cat([(block @ basis).bfloat16() for block in blocks(n)])
+        self.scorer = _Rows(scores, "fp8")
+
+    def _dynamic_state(self) -> list[torch.Tensor]:
+        return [*self.nvfp4, self.basis, *self.scorer.parameters()]
+
+    @torch.no_grad()
+    def refresh(self) -> None:
+        """Re-derive the rows and the scorer in place after the lm_head
+        changed, so CUDA graphs keep pointing at valid tensors."""
+        from vllm.model_executor.layers.quantization.online.lm_head import (
+            refresh_quantized_lm_head,
+        )
+
+        refresh_quantized_lm_head(self.static_head)
+        if not self.num_dynamic_rows:
+            return
+        held, old = (self.nvfp4, self.basis, self.scorer), self._dynamic_state()
+        self._build_dynamic()
+        for dst, src in zip(old, self._dynamic_state(), strict=True):
+            dst.copy_(src)
+        self.nvfp4, self.basis, self.scorer = held
+
+    def _static_row_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Target-vocabulary logits of the static and the picked rows."""
+        n = self.num_static_rows
+        static = self.static_head.quant_method.apply(self.static_head, hidden_states)
+        out = static.new_full((static.shape[0], self.vocab_size), float("-inf"))
+        out[:, :n] = static[:, :n]
+        if not self.num_dynamic_rows:
+            return out
+        import flashinfer
+
+        scores = self.scorer(hidden_states @ self.basis)
+        picks = scores.topk(self.num_dynamic_rows, dim=-1, sorted=False).indices
+        flashinfer.gemv_bf16_fp4_gather(
+            hidden_states, *self.nvfp4, picks, out, out_col_offset=n
+        )
+        return out
+
+
 def load_draft_token_map(model: nn.Module, vllm_config: "VllmConfig") -> None:
     """Restrict a drafter's `DraftVocab` to `speculative_config.draft_token_map`.
 
     EOS ids of the target are always included.
     """
     spec = vllm_config.speculative_config
-    assert spec is not None and spec.draft_token_map is not None
+    assert spec is not None
     draft_vocab = getattr(model, "draft_vocab", None)
     if not isinstance(draft_vocab, DraftVocab):
         raise ValueError(f"draft_token_map is not supported by {type(model).__name__}.")
+    if spec.draft_token_map_static_rows is not None:
+        from vllm.model_executor.layers.quantization.online.lm_head import (
+            register_lm_head_refresh,
+        )
+
+        draft_vocab.load_static_rows(
+            model.lm_head,
+            spec.draft_token_map_static_rows,
+            spec.draft_token_map_dynamic_rows or 0,
+        )
+        if not draft_vocab.quantized:
+            register_lm_head_refresh(model, draft_vocab.refresh)
+        return
+    assert spec.draft_token_map is not None
     model_config = vllm_config.model_config
     eos_ids: list[int] = []
     for eos in (
