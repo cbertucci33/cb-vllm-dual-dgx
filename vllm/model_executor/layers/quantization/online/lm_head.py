@@ -6,12 +6,14 @@ private quantized copies of an already-loaded lm_head for speculative-decoding
 drafters (`draft_lm_head_quantization`)."""
 
 from abc import abstractmethod
+from collections.abc import Callable
 from itertools import chain
 from math import lcm
 from typing import ClassVar, Literal
 from weakref import WeakKeyDictionary
 
 import torch
+import torch.nn.functional as F
 from torch.nn import Module, Parameter
 
 from vllm.logger import init_logger
@@ -19,6 +21,7 @@ from vllm.model_executor.kernels.linear import (
     MPLinearKernel,
     MPLinearLayerConfig,
     choose_mp_linear_kernel,
+    init_nvfp4_linear_kernel,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.online.fp8 import (
@@ -28,7 +31,14 @@ from vllm.model_executor.layers.quantization.online.fp8 import (
 from vllm.model_executor.layers.quantization.online.nvfp4 import (
     Nvfp4WeightOnlyOnlineLinearMethod,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    FLOAT4_E2M1_MAX,
+    ref_nvfp4_quant,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    weight_amax,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     DEFAULT_VOCAB_PADDING_SIZE,
     ParallelLMHead,
@@ -214,6 +224,54 @@ class OnlineLMHeadMethodBase(OnlineLinearBase):
         return self.kernel.apply_weights(layer, x, bias)
 
 
+def _quantize_nvfp4(
+    weight: torch.Tensor, chunk_rows: int = 8192
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """NVFP4-quantize the rows of `weight` without the SM100+ quant kernel.
+
+    Returns packed E2M1 codes (low nibble first), E4M3 scales per 16 values and
+    the fp32 dequantization global scale, in the checkpoint layout.
+    """
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    global_scale = (weight_amax(weight).float() / (FLOAT4_E2M1_MAX * fp8_max)).clamp(
+        min=1e-12
+    )
+    inv_global_scale = (1.0 / global_scale).reshape(())
+    # E2M1 magnitudes 0, 0.5, ..., 6 doubled to integers, mapped to their codes.
+    code_of = torch.zeros(13, dtype=torch.uint8, device=weight.device)
+    code_of[torch.tensor([0, 1, 2, 3, 4, 6, 8, 12])] = torch.arange(
+        8, dtype=torch.uint8
+    ).to(weight.device)
+    n, k = weight.shape
+    packed = torch.empty(n, k // 2, dtype=torch.uint8, device=weight.device)
+    scales = torch.empty(n, k // 16, dtype=torch.float8_e4m3fn, device=weight.device)
+    for start in range(0, n, chunk_rows):
+        rows = slice(start, start + chunk_rows)
+        values, block_scales = ref_nvfp4_quant(weight[rows], inv_global_scale, 16)
+        codes = code_of[(values.abs() * 2).long()] | ((values < 0).to(torch.uint8) << 3)
+        packed[rows] = codes[:, 0::2] | (codes[:, 1::2] << 4)
+        scales[rows] = block_scales.to(torch.float8_e4m3fn)
+    return packed, scales, global_scale
+
+
+class _PrefixNvfp4Method(OnlineLinearBase):
+    """Weight-only NVFP4 lm_head copy on the platform's W4A16 kernel;
+    activations stay in the model dtype."""
+
+    def process_weights_after_loading(self, layer: Module) -> None:
+        packed, scales, global_scale = _quantize_nvfp4(layer.weight)
+        replace_parameter(layer, "weight", packed)
+        replace_parameter(layer, "weight_scale", scales)
+        replace_parameter(layer, "weight_global_scale", global_scale)
+        self.kernel = init_nvfp4_linear_kernel(use_a16=True)
+        self.kernel.process_weights_after_loading(layer)
+
+    def apply(
+        self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        return self.kernel.apply_weights(layer, x, bias)
+
+
 _LM_HEAD_METHODS: dict[str, type[OnlineLinearBase]] = {
     "fp8": Fp8PtpcOnlineLinearMethod,
     "nvfp4": Nvfp4WeightOnlyOnlineLinearMethod,
@@ -236,7 +294,7 @@ def lm_head_padding_size(tp_size: int) -> int:
 def _quantize_copy(
     lm_head: VocabParallelEmbedding,
     quantization: str,
-    token_ids: torch.Tensor | None = None,
+    selection: int | torch.Tensor | None = None,
 ) -> ParallelLMHead:
     if (
         not isinstance(
@@ -249,30 +307,38 @@ def _quantize_copy(
             "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
             "without bias."
         )
-    assert token_ids is None or lm_head.tp_size == 1
-    num_rows, org_rows = lm_head.num_embeddings, lm_head.org_vocab_size
-    if token_ids is not None:
-        num_rows = org_rows = token_ids.numel()
+    assert selection is None or lm_head.tp_size == 1
+    rows, org_rows = lm_head.num_embeddings, lm_head.org_vocab_size
+    method = _LM_HEAD_METHODS[quantization]
+    if isinstance(selection, torch.Tensor):
+        rows = org_rows = selection.numel()
+    elif selection is not None:
+        rows = org_rows = selection
+        if quantization == "nvfp4":
+            method = _PrefixNvfp4Method
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
     dtype = lm_head.weight.dtype
     with set_default_torch_dtype(dtype):
         head = ParallelLMHead(
-            num_rows,
+            rows,
             lm_head.embedding_dim,
             params_dtype=dtype,
             org_num_embeddings=org_rows,
             padding_size=lm_head.padding_size,
             prefix=lm_head.prefix,
             disable_tp=lm_head.disable_tp,
-            quant_method=_LM_HEAD_METHODS[quantization](),
+            quant_method=method(),
         )
-    # Never loaded: a new param sharing the source storage, never a copy of
-    # it, unless only some rows are kept.
+    # Never loaded: a new param sharing the source storage (its first rows,
+    # with selection), never a copy of it.
     weight = lm_head.weight.data
-    if token_ids is not None:
-        weight = weight.new_zeros(head.weight.shape)
-        weight[:num_rows] = lm_head.weight.data[token_ids]
+    if isinstance(selection, torch.Tensor):
+        weight = weight.index_select(0, selection)
+    else:
+        weight = weight[: head.weight.shape[0]]
+    if weight.shape[0] < head.weight.shape[0]:
+        weight = F.pad(weight, (0, 0, 0, head.weight.shape[0] - weight.shape[0]))
     head.weight = torch.nn.Parameter(weight, requires_grad=False)
     head.quant_method.process_weights_after_loading(head)
     # The copy is never loaded. The online loader wrapper captures the layer,
@@ -283,17 +349,20 @@ def _quantize_copy(
     return head
 
 
-# Each quantized copy maps to the head and rows it is derived from. Weak keys,
-# and no module attribute, so the copy never owns the source as a submodule.
-_SOURCES: WeakKeyDictionary[
-    Module, tuple[VocabParallelEmbedding, str, torch.Tensor | None]
-] = WeakKeyDictionary()
+# Each quantized copy maps to the head and row count it is derived from. Weak
+# keys, and no module attribute, so the copy never owns the source as a
+# submodule.
+_SOURCES: WeakKeyDictionary[Module, tuple[VocabParallelEmbedding, str, int | torch.Tensor | None]] = (
+    WeakKeyDictionary()
+)
 
 
 def quantized_lm_head_copy(
     lm_head: VocabParallelEmbedding,
     quantization: Literal["fp8", "nvfp4"],
     token_ids: torch.Tensor | None = None,
+    *,
+    num_rows: int | None = None,
 ) -> ParallelLMHead:
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
 
@@ -303,14 +372,17 @@ def quantized_lm_head_copy(
     unchanged and no bf16 copy of its weight is made. The copy is derived state:
     `refresh_quantized_lm_heads` re-derives it after `lm_head` changes.
 
-    With `token_ids` (tensor parallel size 1 only), the copy holds just those
-    rows of `lm_head`, in that order, padded like any lm_head.
+    With `num_rows` (tensor parallel size 1 only), the copy holds just the
+    first `num_rows` rows of `lm_head`, padded like any lm_head.
     """
-    head = _quantize_copy(lm_head, quantization, token_ids)
+    if token_ids is not None and num_rows is not None:
+        raise ValueError("Specify token_ids or num_rows.")
+    selection = token_ids if token_ids is not None else num_rows
+    head = _quantize_copy(lm_head, quantization, selection)
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, quantization, token_ids)
+    _SOURCES[head] = (lm_head, quantization, selection)
     logger.info(
         "Quantized a %s copy of the lm_head (%d x %d per rank).",
         quantization,
@@ -321,19 +393,38 @@ def quantized_lm_head_copy(
 
 
 @torch.no_grad()
+def refresh_quantized_lm_head(head: Module) -> None:
+    """Re-derive one `quantized_lm_head_copy` from its source head, in place."""
+    fresh = _quantize_copy(*_SOURCES[head])
+    for name, tensor in chain(
+        fresh.named_parameters(recurse=False), fresh.named_buffers(recurse=False)
+    ):
+        getattr(head, name).copy_(tensor)
+
+
+# Other state derived from a source lm_head, keyed by the module that owns it:
+# re-derived with the quantized copies, see register_lm_head_refresh.
+_REFRESH_HOOKS: WeakKeyDictionary[Module, Callable[[], None]] = WeakKeyDictionary()
+
+
+def register_lm_head_refresh(module: Module, refresh: Callable[[], None]) -> None:
+    """Have `refresh_quantized_lm_heads` call `refresh` on any model holding
+    `module`, after weight updates of the source lm_head."""
+    _REFRESH_HOOKS[module] = refresh
+
+
+@torch.no_grad()
 def refresh_quantized_lm_heads(model: Module) -> None:
-    """Re-derive the quantized lm_head copies in `model` from their source heads.
+    """Re-derive the quantized lm_head copies in `model`, and the state
+    registered with `register_lm_head_refresh`, from their source heads.
 
     Copies in place, so CUDA graphs keep pointing at valid tensors.
     """
     for module in model.modules():
-        if module not in _SOURCES:
-            continue
-        fresh = _quantize_copy(*_SOURCES[module])
-        for name, tensor in chain(
-            fresh.named_parameters(recurse=False), fresh.named_buffers(recurse=False)
-        ):
-            getattr(module, name).copy_(tensor)
+        if module in _SOURCES:
+            refresh_quantized_lm_head(module)
+        if (refresh := _REFRESH_HOOKS.get(module)) is not None:
+            refresh()
 
 
 # (parent, attribute, copy) for each copy swapped out by share_source_lm_heads.
@@ -350,7 +441,6 @@ def share_source_lm_heads(model: Module) -> None:
         (module, name, child)
         for module in model.modules()
         for name, child in module.named_children()
-        # A copy of some rows cannot stand in for its source.
         if child in _SOURCES and _SOURCES[child][2] is None
     ]
     for module, name, child in swapped:
