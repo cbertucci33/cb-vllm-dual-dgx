@@ -595,6 +595,22 @@ class HYV4MLAAttention(nn.Module):
         if selected_cls.supports_sink():
             return selected_cls
 
+        capability = current_platform.get_device_capability()
+        if capability is not None and capability.major == 12:
+            # sm120 has no FlashMLA kernel, so the fallback below cannot
+            # validate and the sink bias would be silently dropped. The sm120
+            # MLA backend hands the per-head sink to the kernel, so bind it.
+            from vllm.models.hy_v4_flash.nvidia.sm120 import (
+                FlashSM120SparseBackend,
+                FlashSM120SWABackend,
+            )
+
+            return (
+                FlashSM120SparseBackend
+                if self.is_sparse
+                else FlashSM120SWABackend
+            )
+
         from .flashmla_sparse import HYV4FlashMLASparseBackend
 
         # Mirror how the selector derives the configuration-dependent inputs so
