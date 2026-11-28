@@ -1979,7 +1979,9 @@ class Scheduler(SchedulerInterface):
         keep_end = session.num_tokens - 1
         assert keep_end >= session.num_computed_tokens
         del session._all_token_ids[keep_end:]
-        del session.block_hashes[keep_end // self.hash_block_size :]
+        # A lookahead hash also covers tokens after its block.
+        num_hashed_tokens = keep_end - self.num_hash_lookahead_tokens
+        del session.block_hashes[max(num_hashed_tokens, 0) // self.hash_block_size :]
         session._output_token_ids.clear()
         assert session.prompt_token_ids is not None
         # Extend prompt with kept output tokens.
