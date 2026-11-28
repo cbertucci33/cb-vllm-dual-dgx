@@ -590,6 +590,10 @@ class DraftVocab:
         )
         for name, weight in weights:
             if keep and name.startswith(prefix):
+                if weight.is_meta:
+                    from vllm.model_executor.weight_transfer import materialize_weight
+
+                    weight = materialize_weight(weight)
                 self.head_weights[name.removeprefix(prefix)] = weight.to(
                     "cpu", copy=True
                 )

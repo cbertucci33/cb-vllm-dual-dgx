@@ -52,6 +52,7 @@ from vllm.model_executor.model_loader.ep_weight_filter import (
     should_skip_weight,
 )
 from vllm.model_executor.utils import copy_weight_
+from vllm.model_executor.weight_transfer import flush_weight_transfers
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import hf_api, hf_fs
@@ -1617,6 +1618,8 @@ def composed_weight_loader(
 
     def composed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
         loader(param, loaded_weight)
+        if not param.is_meta:
+            flush_weight_transfers()
         param.data.copy_(fn(param))
         return
 

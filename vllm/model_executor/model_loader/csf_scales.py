@@ -22,6 +22,7 @@ from collections.abc import Iterable, Iterator
 import torch
 
 from vllm.logger import init_logger
+from vllm.model_executor.weight_transfer import materialize_weight
 
 logger = init_logger(__name__)
 
@@ -70,6 +71,9 @@ def decode_csf_scale_streams(
             yield name, tensor
             continue
         parts = pending.setdefault(base, {})
+        if tensor.is_meta:
+            # CSF decoding is numerical; metadata views cannot be decoded.
+            tensor = materialize_weight(tensor).cpu()
         parts[part] = tensor
         if len(parts) == 2:
             del pending[base]

@@ -31,6 +31,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     resolve_quant_method,
 )
 from vllm.model_executor.utils import copy_weight_, kernel_parameters
+from vllm.model_executor.weight_transfer import flush_weight_transfers
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -396,10 +397,10 @@ class RoutedExperts(PluggableLayer):
             # We have to keep the weight scales of w1 and w3 because
             # we need to re-quantize w1/w3 weights after weight loading.
             idx = 0 if shard_id == "w1" else 1
-            param_data[expert_id][idx] = self._to_scalar(loaded_weight)
+            copy_weight_(param_data[expert_id][idx], self._to_scalar(loaded_weight))
         # If we are in the row parallel case (down_proj)
         elif shard_id == "w2":
-            param_data[expert_id] = self._to_scalar(loaded_weight)
+            copy_weight_(param_data[expert_id], self._to_scalar(loaded_weight))
 
     def _load_combined_w13_weight_scale(
         self,
@@ -682,10 +683,11 @@ class RoutedExperts(PluggableLayer):
     ):
         param_data = param.data
 
-        # Used for both scalar input_scale and the size-2 `weight_shape`
-        # param (compressed-tensors). Assign directly so both shapes load;
-        # _to_scalar's reshape(()) would reject the size-2 weight_shape.
-        param_data[expert_id] = loaded_weight
+        # Preserve assignment's scalar/singleton handling and vector metadata.
+        target = param_data[expert_id]
+        if target.numel() == loaded_weight.numel():
+            loaded_weight = loaded_weight.reshape(target.shape)
+        copy_weight_(target, loaded_weight)
 
     @overload
     def weight_loader(
@@ -852,8 +854,9 @@ class RoutedExperts(PluggableLayer):
 
         # Case input scale: input_scale loading is only supported for fp8
         if "input_scale" in weight_name:
-            # this is needed for compressed-tensors only
-            loaded_weight = loaded_weight.to(param.data.device)
+            if "compressed" in quant_method_name.lower():
+                flush_weight_transfers()
+                loaded_weight = loaded_weight.to(param.data.device)
 
             # ModelOpt and Quark NVFP4 store w13 input scales as two logical
             # shards. The generic assignment below would broadcast w1/w3 into
@@ -869,8 +872,9 @@ class RoutedExperts(PluggableLayer):
             ):
                 scale_expert_id = global_expert_id if use_global_sf else expert_id
                 scale_shard_id = 0 if shard_id == "w1" else 1
-                param.data[scale_expert_id][scale_shard_id] = self._to_scalar(
-                    loaded_weight
+                copy_weight_(
+                    param.data[scale_expert_id][scale_shard_id],
+                    self._to_scalar(loaded_weight),
                 )
                 return True if return_success else None
 
