@@ -1869,12 +1869,30 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             dtype=torch.float32,
             device=x.device,
         )
-        for expert_id in range(layer.local_num_experts):
-            positions = (ids == expert_id).nonzero(as_tuple=False)
-            if positions.shape[0] == 0:
-                continue
-            token_ids = positions[:, 0]
-            route_ids = positions[:, 1]
+        # Group routed tokens by expert once per layer. The previous form tested
+        # every expert against every slot, which is 512 device syncs per layer
+        # even when only eight experts are active; sorting turns that into one
+        # argsort plus one pass over the experts that actually own tokens.
+        # Experts are still visited in ascending id order and accumulated with
+        # one index_add_ each, so the summation order (and the result) is the
+        # same as the scan it replaces.
+        num_slots = ids.shape[1]
+        flat_ids = ids.reshape(-1)
+        order = torch.argsort(flat_ids, stable=True)
+        # Padding and dropped routes arrive as -1. The scan this replaces only
+        # ever compared against expert ids >= 0, so those slots contributed
+        # nothing; drop them before grouping instead of treating -1 as an
+        # expert.
+        order = order[flat_ids[order] >= 0]
+        active, counts = torch.unique_consecutive(flat_ids[order], return_counts=True)
+        bounds = counts.cumsum(0).tolist()
+        active_ids = active.tolist()
+        offset = 0
+        for expert_id, end in zip(active_ids, bounds):
+            selection = order[offset:end]
+            offset = end
+            token_ids = selection // num_slots
+            route_ids = selection % num_slots
             expert_input = x_2d.index_select(0, token_ids)
             gate = self._apply_expert(layer, "w13", expert_input, expert_id, "w1")
             up = self._apply_expert(layer, "w13", expert_input, expert_id, "w3")
