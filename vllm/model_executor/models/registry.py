@@ -97,6 +97,10 @@ _TEXT_GENERATION_MODELS = {
         "DeepseekV32ForCausalLM",
     ),
     "DeepseekV4ForCausalLM": ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM"),
+    "DeepseekV4VisionForCausalLM": (
+        "vllm.plugins.dsv4_vision.model",
+        "DeepseekV4VisionForCausalLM",
+    ),
     "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
     "DoryForCausalLM": ("dory", "DoryForCausalLM"),
     "Dory1_5ForCausalLM": ("dory1_5", "Dory1_5ForCausalLM"),

@@ -23,6 +23,7 @@ QuantizationMethods = Literal[
     "modelopt_mxfp8",
     "modelopt_int8",
     "modelopt_mixed",
+    "exl3",
     "auto_gptq",
     "gptq",
     "gptq_marlin",
@@ -143,6 +144,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         CompressedTensorsConfig,
     )
     from .experts_int8 import ExpertsInt8Config
+    from .exl3 import Exl3Config
     from .fbgemm_fp8 import FBGEMMFp8Config
     from .fp8 import Fp8Config
     from .humming import HummingConfig
@@ -172,6 +174,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "modelopt_mxfp8": ModelOptMxFp8Config,
         "modelopt_int8": ModelOptInt8Config,
         "modelopt_mixed": ModelOptMixedPrecisionConfig,
+        "exl3": Exl3Config,
         "auto_gptq": AutoGPTQConfig,
         "gptq": AutoGPTQConfig,
         "gptq_marlin": AutoGPTQConfig,
