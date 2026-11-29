@@ -292,6 +292,29 @@ def _maybe_remap_ling_mxfp4_weight_names(
     return weights
 
 
+def _exl3_checkpoint_has(quant_config, prefix: str) -> bool:
+    """True when the EXL3 manifest declares this checkpoint prefix."""
+    checker = getattr(quant_config, "_is_exl3_prefix", None)
+    if checker is None:
+        return False
+    for candidate in (prefix, prefix.replace(".self_attn", ".attention")):
+        try:
+            if checker(candidate):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _exl3_fused_qkv(quant_config, prefix: str) -> bool:
+    for candidate in (prefix, prefix.replace(".self_attn", ".attention")):
+        if _exl3_checkpoint_has(quant_config, f"{candidate}.qkv_proj") and not _exl3_checkpoint_has(
+            quant_config, f"{candidate}.qkvb_proj"
+        ):
+            return True
+    return False
+
+
 def _is_fp8_module_excluded(
     quant_config: QuantizationConfig | None,
     prefix: str,
@@ -700,18 +723,31 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
 
         projection_size = self.head_dim * self.num_heads
         self.projection_size_per_partition = projection_size // self.tp_size
-        self.separate_b_proj = _is_fp8_module_excluded(quant_config, f"{prefix}.b_proj")
+        self.separate_b_proj = _is_fp8_module_excluded(
+            quant_config, f"{prefix}.b_proj"
+        ) or _exl3_fused_qkv(quant_config, prefix)
         self.qkv_proj: MergedColumnParallelLinear | None
         self.b_proj: ColumnParallelLinear | None
         self.qkvb_proj: MergedColumnParallelLinear | None
         if self.separate_b_proj:
-            self.qkv_proj = MergedColumnParallelLinear(
-                self.hidden_size,
-                [projection_size, projection_size, projection_size],
-                bias=False,
-                quant_config=quant_config,
-                prefix=f"{prefix}.qkv_proj",
-            )
+            if _exl3_fused_qkv(quant_config, prefix):
+                # EXL3 checkpoints store one fused qkv matrix; a merged param
+                # would demand one tensor per shard and reject it.
+                self.qkv_proj = ColumnParallelLinear(
+                    self.hidden_size,
+                    3 * projection_size,
+                    bias=False,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.qkv_proj",
+                )
+            else:
+                self.qkv_proj = MergedColumnParallelLinear(
+                    self.hidden_size,
+                    [projection_size, projection_size, projection_size],
+                    bias=False,
+                    quant_config=quant_config,
+                    prefix=f"{prefix}.qkv_proj",
+                )
             self.b_proj = ColumnParallelLinear(
                 self.hidden_size,
                 self.num_heads,
@@ -1615,6 +1651,15 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
                         break
             if loaded:
                 continue
+
+            if name.endswith(".self_attn.conv1d.weight"):
+                base = name[: -len("conv1d.weight")]
+                targets = [base + "q_conv1d.weight", base + "k_conv1d.weight", base + "v_conv1d.weight"]
+                if all(t in params_dict for t in targets) and weight.shape[0] % 3 == 0:
+                    third = weight.shape[0] // 3
+                    for target, part in zip(targets, weight.split(third, dim=0)):
+                        load_param(target, part)
+                    continue
 
             if ".mlp.experts." in name:
                 for param_name, weight_name, expert_id, shard_id in expert_mappings:
