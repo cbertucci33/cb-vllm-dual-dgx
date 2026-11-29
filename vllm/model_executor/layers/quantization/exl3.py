@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import json
 import os
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import regex as re
@@ -287,6 +289,18 @@ def _exl3_gemm_fake(
     )
 
 
+# --- temporary diagnostics: per-module post-load tracing ---
+_EXL3_TRACE_ENABLED = os.environ.get("VLLM_EXL3_TRACE") == "1"
+_EXL3_TRACE_COUNT = 0
+
+def _exl3_trace(label: str) -> None:
+    global _EXL3_TRACE_COUNT
+    if not _EXL3_TRACE_ENABLED:
+        return
+    _EXL3_TRACE_COUNT += 1
+    if _EXL3_TRACE_COUNT % 250 == 0:
+        logger.info("exl3 post-load: %d modules (%s)", _EXL3_TRACE_COUNT, label)
+
 class Exl3Config(QuantizationConfig):
     """Configuration for modern and legacy EXL3 trellis checkpoints."""
 
@@ -297,6 +311,7 @@ class Exl3Config(QuantizationConfig):
         codebook: str | None = None,
         version: str | None = None,
         tensor_storage: dict[str, Any] | None = None,
+        prefix_aliases: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.bits = bits
@@ -304,8 +319,11 @@ class Exl3Config(QuantizationConfig):
         self.codebook = codebook
         self.version = version
         self.tensor_storage = tensor_storage or {}
+        self.prefix_aliases = prefix_aliases or {}
         self._eager_checked = False
         self.rank_sliced_metadata: dict[str, Any] | None = None
+        self._index_prefixes: dict[str, set[str]] | None = None
+        self._index_aliases: dict[str, str] | None = None
 
     def get_name(self) -> QuantizationMethods:
         return "exl3"
@@ -331,6 +349,7 @@ class Exl3Config(QuantizationConfig):
             codebook=config.get("codebook"),
             version=config.get("version"),
             tensor_storage=config.get("tensor_storage"),
+            prefix_aliases=config.get("prefix_aliases"),
         )
 
     @classmethod
@@ -532,17 +551,16 @@ class Exl3Config(QuantizationConfig):
             return BaseKVCacheMethod(self)
         return None
 
-    def _storage_entry(self, prefix: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _storage_candidates(prefix: str) -> list[str]:
         candidates = [prefix]
         if prefix.startswith("model."):
             candidates.append(prefix.removeprefix("model."))
         else:
             candidates.append(f"model.{prefix}")
 
-        # Multimodal wrappers often add an extra `model` or `language_model`
-        # segment relative to vLLM's text-only module — interior
-        # (`model.language_model.layers...`) or leading
-        # (`language_model.lm_head`), so leading segments collapse too.
+        # Multimodal wrappers add or drop a leading model/language_model
+        # segment relative to vLLM text-only module paths.
         parts = prefix.split(".")
         for removable in ("model", "language_model"):
             for idx in range(0, len(parts) - 1):
@@ -552,16 +570,100 @@ class Exl3Config(QuantizationConfig):
                 candidates.extend((collapsed, f"model.{collapsed}"))
                 if collapsed.startswith("model."):
                     candidates.append(collapsed.removeprefix("model."))
+        return list(dict.fromkeys(candidates))
 
-        for candidate in dict.fromkeys(candidates):
+    def _storage_entry(self, prefix: str) -> dict[str, Any] | None:
+        alias = self.prefix_aliases.get(prefix)
+        if alias:
+            entry = self.tensor_storage.get(alias)
+            if entry is not None:
+                return entry
+        candidates = self._storage_candidates(prefix)
+        for candidate in candidates:
             entry = self.tensor_storage.get(candidate)
             if entry is not None:
                 return entry
-        return None
+        return self._index_entry(candidates)
 
+    def _checkpoint_index(self) -> dict[str, set[str]]:
+        # Tensor field names per module prefix, from the shard index.
+        # The converter manifest can omit modules that are quantized in the
+        # shards (multimodal towers, adapters). The index says what the
+        # checkpoint actually stores, so it decides whether a layer is EXL3.
+        if self._index_prefixes is not None:
+            return self._index_prefixes
+        prefixes: dict[str, set[str]] = {}
+        weight_map: dict[str, str] = {}
+        try:
+            vllm_config = get_current_vllm_config_or_none()
+            model_path = (
+                getattr(vllm_config.model_config, "model", None)
+                if vllm_config is not None
+                else None
+            )
+            if model_path:
+                index_path = Path(model_path) / "model.safetensors.index.json"
+                if index_path.is_file():
+                    weight_map = json.loads(index_path.read_text()).get(
+                        "weight_map", {}
+                    )
+        except Exception:
+            weight_map = {}
+        for name in weight_map:
+            leaf = name.rsplit(".", 1)[-1]
+            if leaf not in ("trellis", "suh", "svh", "su", "sv", "mcg", "mul1"):
+                continue
+            prefixes.setdefault(name.rsplit(".", 1)[0], set()).add(leaf)
+        aliases: dict[str, str] = {}
+        for prefix in prefixes:
+            parent, _, leaf = prefix.rpartition(".")
+            if parent and leaf.isdigit() and parent not in aliases:
+                aliases[parent] = prefix
+        self._index_aliases = aliases
+        self._index_prefixes = prefixes
+        return prefixes
+
+    def _index_entry(self, candidates: list[str]) -> dict[str, Any] | None:
+        index = self._checkpoint_index()
+        if not index:
+            return None
+        # vLLM renames some modules on load (a Sequential adapter at
+        # linear_proj.0 becomes linear_proj.linear_fc1, for example).
+        # The shard index keeps the checkpoint name, so a numeric leaf
+        # is aliased to its container and that path is tried too.
+        aliases = self._index_aliases or {}
+        # A renamed submodule is matched through its container: the
+        # adapter at linear_proj.0 arrives as linear_proj.linear_fc1.
+        extended = list(candidates)
+        for candidate in candidates:
+            parent = candidate.rsplit(".", 1)[0] if "." in candidate else None
+            if parent and parent not in extended:
+                extended.append(parent)
+        for candidate in extended:
+            leaves = index.get(candidate)
+            if leaves is None:
+                alias = aliases.get(candidate)
+                leaves = index.get(alias) if alias else None
+            if leaves:
+                return {
+                    "quant_format": "exl3",
+                    "stored_tensors": {
+                        f"{candidate}.{leaf}": {} for leaf in sorted(leaves)
+                    },
+                }
+        return None
     def _is_exl3_prefix(self, prefix: str) -> bool:
         entry = self._storage_entry(prefix)
-        return entry is not None and entry.get("quant_format") == "exl3"
+        if entry is None:
+            return False
+        if entry.get("quant_format") == "exl3":
+            return True
+        # A stored trellis is proof on its own: manifests written by
+        # the converter can omit the format flag on added entries.
+        return any(
+            name.endswith(".trellis")
+            for name in entry.get("stored_tensors", {})
+        )
 
     def _linear_prefix_is_exl3(self, prefix: str) -> bool:
         if self._is_exl3_prefix(prefix):
@@ -734,6 +836,7 @@ class Exl3LinearMethod(LinearMethodBase):
             layer.register_parameter(name, param)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        _exl3_trace("linear")
         self._materialize_legacy_hadamard(layer)
         missing: list[str] = []
         for attr in ("suh", "svh", "trellis"):
@@ -1282,6 +1385,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 )
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        _exl3_trace("moe")
         required = {"w13": ("w1", "w3"), "w2": ("w2",)}
         missing: list[str] = []
         for prefix, shard_ids in required.items():
@@ -1301,13 +1405,29 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         if self.quant_config.rank_sliced_metadata is None:
             self._shard_tensors_for_tensor_parallel(layer)
         device = layer.w13_trellis.device
+        # Expert tensors of one projection share a shape, so a single stacked
+        # transfer replaces one .to()/.contiguous() per expert. On a full model
+        # the per-tensor form issues roughly a million tiny copies and stalls
+        # startup for many minutes.
         for prefix in ("w13", "w2"):
             for attr in ("suh", "svh", "trellis", "mcg", "mul1"):
                 param = getattr(layer, f"{prefix}_{attr}")
-                for key, tensor in list(param.exl3_tensors.items()):
-                    param.exl3_tensors[key] = tensor.to(
+                items = list(param.exl3_tensors.items())
+                if not items:
+                    continue
+                shapes = {tensor.shape for _, tensor in items}
+                if len(shapes) == 1 and items[0][1].dim() > 0:
+                    stacked = torch.stack([tensor for _, tensor in items]).to(
                         device=device, non_blocking=True
-                    ).contiguous()
+                    )
+                    for index, (key, _) in enumerate(items):
+                        param.exl3_tensors[key] = stacked[index]
+                    param._exl3_stacked = stacked
+                else:
+                    for key, tensor in items:
+                        param.exl3_tensors[key] = tensor.to(
+                            device=device, non_blocking=True
+                        ).contiguous()
         self._validate_moe_shapes(layer)
 
         if self.quant_config.rank_sliced_metadata is not None:
@@ -1714,9 +1834,16 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         del shared_experts, shared_experts_input
-        if layer.activation != MoEActivation.SILU:
+        # Bailing-style MoE clamps the SwiGLU in later layers:
+        #   act = min(silu(gate), L) * clamp(up, -L, L)
+        # with a per-layer L carried on the layer as swiglu_limit.
+        swiglu_limit = 0.0
+        if layer.activation == MoEActivation.SWIGLUSTEP:
+            swiglu_limit = float(getattr(layer, "swiglu_limit", 0.0) or 0.0)
+        elif layer.activation != MoEActivation.SILU:
             raise NotImplementedError(
-                f"EXL3 correctness MoE supports SiLU only, got {layer.activation}"
+                "EXL3 MoE supports SiLU and SWIGLUSTEP, got "
+                f"{layer.activation}"
             )
         if layer.expert_map is not None:
             raise NotImplementedError("EXL3 MoE expert maps/EPLB are not supported")
@@ -1751,7 +1878,12 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             expert_input = x_2d.index_select(0, token_ids)
             gate = self._apply_expert(layer, "w13", expert_input, expert_id, "w1")
             up = self._apply_expert(layer, "w13", expert_input, expert_id, "w3")
-            hidden = torch.nn.functional.silu(gate) * up
+            if swiglu_limit > 0:
+                hidden = torch.clamp(
+                    torch.nn.functional.silu(gate), max=swiglu_limit
+                ) * torch.clamp(up, -swiglu_limit, swiglu_limit)
+            else:
+                hidden = torch.nn.functional.silu(gate) * up
             expert_output = self._apply_expert(layer, "w2", hidden, expert_id, "w2")
             route_weight = weights[token_ids, route_ids].unsqueeze(-1)
             output.index_add_(
