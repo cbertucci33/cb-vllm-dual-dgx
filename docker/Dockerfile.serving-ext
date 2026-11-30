@@ -4,7 +4,9 @@
 # grouped prefill tier and decode pre-tune are silently disabled and Ling runs
 # degraded. The wheel is committed at docker/artifacts so this image builds
 # from main alone, with no dependency on an older published image.
+# Bytecode is stripped so two nodes built from this file carry identical files.
 FROM vllm-cb:65
 COPY docker/artifacts/exllamav3-1.6.7-cp312-cp312-linux_aarch64.whl /tmp/exllamav3-1.6.7-cp312-cp312-linux_aarch64.whl
 RUN pip install --no-deps --no-cache-dir --break-system-packages /tmp/exllamav3-1.6.7-cp312-cp312-linux_aarch64.whl \
- && rm -f /tmp/exllamav3-1.6.7-cp312-cp312-linux_aarch64.whl
+ && rm -f /tmp/exllamav3-1.6.7-cp312-cp312-linux_aarch64.whl \
+ && find /usr/local/lib/python3.12/dist-packages/exllamav3 -name __pycache__ -type d -prune -exec rm -rf {} +
