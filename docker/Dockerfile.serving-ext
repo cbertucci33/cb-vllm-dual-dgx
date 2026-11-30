@@ -1,10 +1,9 @@
 # Revision 66: single serving image with the EXL3 extension.
 # Base (rev 65) is the frozen main tree with no model-specific extras.
-# exllamav3 and its 126 MB extension are required by the Ling EXL3 path;
-# without them the grouped prefill tier and decode pre-tune are silently
-# disabled and Ling runs degraded.
-FROM vllm-cb:62 AS exl3src
+# The exllamav3 extension is required by the Ling EXL3 path: without it the
+# grouped prefill tier and decode pre-tune are silently disabled and Ling runs
+# degraded. The wheel is committed at docker/wheels so this image builds from
+# main alone, with no dependency on an older published image.
 FROM vllm-cb:65
-COPY --from=exl3src /usr/local/lib/python3.12/dist-packages/exllamav3 /usr/local/lib/python3.12/dist-packages/exllamav3
-COPY --from=exl3src /usr/local/lib/python3.12/dist-packages/exllamav3-1.6.7.dist-info /usr/local/lib/python3.12/dist-packages/exllamav3-1.6.7.dist-info
-COPY --from=exl3src /usr/local/lib/python3.12/dist-packages/exllamav3_ext.cpython-312-aarch64-linux-gnu.so /usr/local/lib/python3.12/dist-packages/
+COPY docker/artifacts/exllamav3-1.6.7-cp312-cp312-linux_aarch64.whl /tmp/exl3.whl
+RUN pip install --no-deps --no-cache-dir /tmp/exl3.whl && rm -f /tmp/exl3.whl
