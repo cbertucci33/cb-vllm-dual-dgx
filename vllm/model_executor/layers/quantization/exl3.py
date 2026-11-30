@@ -1182,6 +1182,14 @@ def _exl3_moe_weight_loader(
 _exl3_moe_weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]
 
 
+# Rows per expert at which the grouped reconstruct tier pays for itself.
+# Reconstruct expands an expert's packed trellis into an fp16 slab, so it moves
+# roughly six times the weight bytes the direct trellis GEMM reads. That is a
+# loss until a group has enough rows to be compute-bound rather than
+# bandwidth-bound; below this the per-expert path is cheaper.
+_RECON_MIN_ROWS = 256
+
+
 class Exl3MoEMethod(FusedMoEMethodBase):
     """Correctness MoE path: route, then use three dense EXL3 GEMMs/expert."""
 
@@ -1319,7 +1327,94 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         # copy inside CUDA graph capture on the first replay.
         for group, shard_id in (("w13", "w1"), ("w13", "w3"), ("w2", "w2")):
             self._expert_ptr_table(layer, group, shard_id)
+        self._build_batch_recon(layer)
         self._pretune_decode_shapes(layer)
+
+    def _build_batch_recon(self, layer: RoutedExperts) -> None:
+        """Per-layer constants for the grouped prefill tier.
+
+        The tier itself lives in exllamav3 (moe_batch_recon): it dequantises a
+        group of experts once, runs one batched GEMM per projection over the
+        group slab, and scatters in fixed expert order. Building it here means
+        prefill costs groups rather than experts in kernel launches.
+        """
+        layer._exl3_batch_recon = None
+        if self.quant_config.rank_sliced_metadata is not None:
+            return
+        try:
+            from exllamav3.modules.moe_batch_recon import BatchReconLayer
+        except Exception as exc:  # pragma: no cover - install-dependent
+            logger.warning_once("EXL3 grouped prefill tier unavailable: %s", exc)
+            return
+
+        count = int(layer.local_num_experts)
+        inter = int(layer.exl3_intermediate_size_per_partition)
+        hidden = int(layer.exl3_hidden_size)
+        # exllamav3 dims are (k, n, K) where K is the bitrate the trellis was
+        # packed at, not a row count: a trellis is [k/16, n/16, 16*K].
+        t13 = layer.w13_trellis.exl3_tensors[(0, "w1")]
+        t2 = layer.w2_trellis.exl3_tensors[(0, "w2")]
+        bitrate13 = int(t13.shape[2]) // 16
+        bitrate2 = int(t2.shape[2]) // 16
+        dims_g = (hidden, inter, bitrate13)
+        dims_u = (hidden, inter, bitrate13)
+        dims_d = (inter, hidden, bitrate2)
+        cb_g = self._codebook_flags(layer, "w13", "w1")
+        cb_u = self._codebook_flags(layer, "w13", "w3")
+        cb_d = self._codebook_flags(layer, "w2", "w2")
+        scales = {
+            "g": self._expert_scales(layer, "w13", "w1"),
+            "u": self._expert_scales(layer, "w13", "w3"),
+            "d": self._expert_scales(layer, "w2", "w2"),
+        }
+        activation = "silu"
+        limit = 0.0
+        if layer.activation == MoEActivation.SWIGLUSTEP:
+            limit = float(getattr(layer, "swiglu_limit", 0.0) or 0.0)
+        try:
+            recon = BatchReconLayer(
+                dims_g,
+                dims_u,
+                dims_d,
+                cb_g,
+                cb_u,
+                cb_d,
+                activation,
+                limit,
+                layer.w13_trellis.device,
+                scales,
+            )
+            recon.set_static_pointers(
+                self._expert_ptr_table(layer, "w13", "w1")[0],
+                self._expert_ptr_table(layer, "w13", "w3")[0],
+                self._expert_ptr_table(layer, "w2", "w2")[0],
+            )
+        except Exception as exc:  # pragma: no cover - config-dependent
+            logger.warning_once("EXL3 grouped prefill tier disabled: %s", exc)
+            return
+        layer._exl3_batch_recon = recon
+        logger.info_once(
+            "EXL3 grouped prefill tier ready: cap=%d max_rows=%d",
+            recon.cap,
+            recon.max_rows,
+        )
+
+    @staticmethod
+    def _codebook_flags(layer: RoutedExperts, group: str, shard_id: str):
+        mcg = getattr(layer, f"{group}_mcg").exl3_tensors
+        mul1 = getattr(layer, f"{group}_mul1").exl3_tensors
+        has_mcg = (0, shard_id) in mcg
+        has_mul1 = (0, shard_id) in mul1
+        return (has_mcg, has_mul1)
+
+    @staticmethod
+    def _expert_scales(layer: RoutedExperts, group: str, shard_id: str):
+        suh = getattr(layer, f"{group}_suh").exl3_tensors
+        svh = getattr(layer, f"{group}_svh").exl3_tensors
+        return (
+            [suh[(e, shard_id)] for e in range(int(layer.local_num_experts))],
+            [svh[(e, shard_id)] for e in range(int(layer.local_num_experts))],
+        )
 
         if self.quant_config.rank_sliced_metadata is not None:
             # Rank-sliced payloads keep their per-expert tensors, so the same
@@ -1572,29 +1667,44 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         # one index_add_ each, so the summation order (and the result) is the
         # same as the scan it replaces.
         num_slots = ids.shape[1]
+        num_experts = int(layer.local_num_experts)
         flat_ids = ids.reshape(-1)
-        order = torch.argsort(flat_ids, stable=True)
-        # Padding and dropped routes arrive as -1. The scan this replaces only
-        # ever compared against expert ids >= 0, so those slots contributed
-        # nothing; drop them before grouping instead of treating -1 as an
-        # expert.
-        order = order[flat_ids[order] >= 0]
-        active, counts = torch.unique_consecutive(flat_ids[order], return_counts=True)
-        bounds = counts.cumsum(0).tolist()
-        active_ids = active.tolist()
+        # Padding and dropped routes arrive as -1. Park them in a sentinel
+        # bucket past the last expert: they sort to the end, contribute a zero
+        # weight, and never form a segment of their own. Everything up to the
+        # host read of the segment bounds is a device tensor, so the layout is
+        # one stable sort plus one bincount instead of a unique scan.
+        bucket_ids = torch.where(flat_ids >= 0, flat_ids, num_experts)
+        order = torch.argsort(bucket_ids, stable=True)
+        token_ids_all = order // num_slots
+        route_ids_all = order % num_slots
+        route_weights_all = weights[token_ids_all, route_ids_all]
+        # Fixed length num_experts + 1 whether or not the sentinel is used, so
+        # the shape does not depend on the routing decision.
+        counts = torch.bincount(
+            bucket_ids[order], minlength=num_experts + 1
+        )[:num_experts]
+        # Only experts that own rows form a segment, and the segment bounds are
+        # cumulative row counts over that same subset, so ids and bounds stay
+        # aligned one-to-one.
+        active_mask = counts > 0
+        active_counts = counts[active_mask]
+        bounds = active_counts.cumsum(0).tolist()
+        active_ids = torch.nonzero(active_mask, as_tuple=False).flatten().tolist()
+        num_valid = int(active_counts.sum())
         offset = 0
         # Decode: one slot per expert. Bundle all active experts into three
         # mgemm launches (gate, up, down) instead of three launches *per
         # expert, paying E x E tiny rows for it.
-        counts_list = counts.tolist()
+        counts_list = active_counts.tolist()
         if (
             ids.shape[0] <= 64
-            and 1 <= len(active_ids) <= 64
+            and 1 <= num_valid <= 64
             and all(c == 1 for c in counts_list)
             and os.environ.get("HERETIC_EXL3_MOE_BUNDLE", "1") != "0"
         ):
-            token_ids = order // num_slots
-            route_ids = order % num_slots
+            token_ids = order[:num_valid] // num_slots
+            route_ids = order[:num_valid] % num_slots
             rows = x_2d.index_select(0, token_ids).unsqueeze(0)
             gate = self._bundle_experts(layer, "w13", "w1", active_ids, rows)
             up = self._bundle_experts(layer, "w13", "w3", active_ids, rows)
@@ -1607,7 +1717,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             expert_output = self._bundle_experts(
                 layer, "w2", "w2", active_ids, hidden.unsqueeze(0)
             )
-            route_weight = weights[token_ids, route_ids].unsqueeze(-1)
+            route_weight = route_weights_all[:num_valid].unsqueeze(-1)
             output.index_add_(
                 0,
                 token_ids,
@@ -1616,7 +1726,74 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             output = output.reshape(*original_shape, output.shape[-1])
             return output if output.dtype == original_dtype else output.to(original_dtype)
 
+        # Grouped prefill tier: every expert owning more than one routed row goes
+        # through the batched reconstruct path, which dequantises a group of
+        # experts once and runs one batched GEMM per projection. One-row experts
+        # stay on the per-expert path below, where a group gains nothing.
+        recon = getattr(layer, "_exl3_batch_recon", None)
+        if recon is not None and num_valid > 1:
+            from exllamav3.modules.moe_batch_recon import plan_groups
+
+            count_of = dict(zip(active_ids, counts_list))
+            heavy = [
+                e
+                for e, c in zip(active_ids, counts_list)
+                if _RECON_MIN_ROWS <= c <= recon.max_rows
+            ]
+            if heavy:
+                groups = plan_groups(heavy, lambda e: count_of[e], recon.cap)
+                starts_all = [0]
+                for c in counts.tolist():
+                    starts_all.append(starts_all[-1] + c)
+                token_ids_all = order[:num_valid] // num_slots
+                y_ext = torch.cat(
+                    [
+                        x_2d,
+                        torch.zeros(
+                            (1, x_2d.shape[1]), dtype=x_2d.dtype, device=x_2d.device
+                        ),
+                    ]
+                )
+                tok_ext = torch.cat(
+                    [
+                        token_ids_all,
+                        torch.full(
+                            (1,), x_2d.shape[0], dtype=torch.long, device=x_2d.device
+                        ),
+                    ]
+                )
+                w_ext = torch.cat(
+                    [
+                        route_weights_all[:num_valid],
+                        torch.zeros((1,), dtype=torch.float16, device=x_2d.device),
+                    ]
+                )
+                grouped = torch.zeros(
+                    (x_2d.shape[0] + 1, layer.hidden_size),
+                    dtype=torch.float32,
+                    device=x_2d.device,
+                )
+                for grp in groups:
+                    recon.run_group(
+                        y_ext,
+                        grouped,
+                        tok_ext,
+                        w_ext,
+                        grp,
+                        [starts_all[e] for e in grp],
+                        [count_of[e] for e in grp],
+                    )
+                output += grouped[: x_2d.shape[0]]
+                handled = set().union(*groups)
+            else:
+                handled = set()
+        else:
+            handled = set()
+
         for expert_id, end in zip(active_ids, bounds):
+            if expert_id in handled:
+                offset = end
+                continue
             selection = order[offset:end]
             offset = end
             token_ids = selection // num_slots
