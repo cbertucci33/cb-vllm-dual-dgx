@@ -40,6 +40,7 @@ _B12X_SUBMODULES = {
         "b12x.attention.paged",
         "b12x.gemm.blockscaled",
         # TODO: Remove once B12X exposes the scale-swizzle API publicly.
+        "b12x._lib.intrinsics.reference",
         "b12x._lib.intrinsics",
         "b12x.gemm.mxfp8_linear",
         "b12x.gemm.tensor_fp8_linear",
@@ -62,7 +63,12 @@ def get_b12x_blockscaled() -> ModuleType | None:
 
 
 def get_b12x_intrinsics() -> ModuleType | None:
-    return _get_submodule("b12x._lib.intrinsics")
+    # spark-vllm-docker: resolve the B12X scale-swizzle export.
+    for name in ("b12x._lib.intrinsics.reference", "b12x._lib.intrinsics"):
+        module = _get_submodule(name)
+        if callable(getattr(module, "swizzle_block_scale", None)):
+            return module
+    return None
 
 
 def get_b12x_mxfp8_linear() -> ModuleType | None:
