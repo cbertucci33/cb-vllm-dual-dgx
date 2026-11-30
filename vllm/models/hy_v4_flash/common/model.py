@@ -28,6 +28,17 @@ _EXPERT_WEIGHT = re.compile(
 )
 
 
+_EXL3_EXPERT_WEIGHT = re.compile(
+    r"(.*\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)"
+    r"\.(trellis|suh|svh|su|sv|mcg|mul1)"
+)
+_EXL3_PROJECTIONS = {
+    "gate_proj": ("w13", "w1"),
+    "up_proj": ("w13", "w3"),
+    "down_proj": ("w2", "w2"),
+}
+
+
 class HYV4FlashModelMixin(nn.Module):
     """Engram layers and audited checkpoint loading for `HYV4FlashModel`.
 
@@ -74,6 +85,16 @@ class HYV4FlashModelMixin(nn.Module):
             weight_name: (param_name, expert_id, shard)
             for param_name, weight_name, expert_id, shard in self.get_expert_mapping()
         }
+        # EXL3 routed-expert components hang off the MoE layer as
+        # w13_/w2_ parameters. Index them by layer so the expert records
+        # below resolve without assuming how the MoE module is nested.
+        exl3_lookup: dict[tuple[str, str], Any] = {}
+        for param_name, param in parameters.items():
+            if getattr(param, "exl3_tensors", None) is None:
+                continue
+            head, _, component = param_name.rpartition(".")
+            if head.startswith("layers."):
+                exl3_lookup[(head.split(".")[1], component)] = param
         loaded: set[str] = set()
         for name, value in HYV4_WEIGHTS_MAPPER.apply(weights):
             if is_pp_missing_parameter(name, self):
@@ -93,6 +114,30 @@ class HYV4FlashModelMixin(nn.Module):
                     local_name, part = filled
                     target = f"layers.{layer}.engram_layer.{local_name}"
                     self._record_part(target, part)
+                    loaded.add(target)
+                continue
+            exl3 = _EXL3_EXPERT_WEIGHT.fullmatch(name)
+            if exl3 is not None:
+                prefix, expert_id, projection, leaf = exl3.groups()
+                group, shard = _EXL3_PROJECTIONS[projection]
+                layer_id = prefix.split(".")[1]
+                parameter = exl3_lookup.get((layer_id, f"{group}_{leaf}"))
+                target = f"{prefix}.{group}_{leaf}"
+                if parameter is None:
+                    raise ValueError(
+                        f"Unknown Flash EXL3 expert weight: {name} "
+                        f"(layer {layer_id}, {group}_{leaf} missing)"
+                    )
+                success = parameter.weight_loader(
+                    parameter,
+                    value,
+                    name,
+                    shard_id=shard,
+                    expert_id=int(expert_id),
+                    return_success=True,
+                )
+                if success:
+                    self._record_part(target, (int(expert_id), shard))
                     loaded.add(target)
                 continue
             expert = _EXPERT_WEIGHT.fullmatch(name)

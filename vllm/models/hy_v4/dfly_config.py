@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from transformers import PreTrainedConfig
 
 from vllm.platforms import current_platform
+from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 from vllm.v1.worker.gpu.spec_decode.dfly.config import DFlySpeculatorConfig
 
 if TYPE_CHECKING:
@@ -104,6 +105,45 @@ def _validate_dfly_quantization(config: object) -> None:
             )
         return
     _validate_checkpoint_quantization(config)
+
+
+def _validate_dfly_exl3_target(target: object) -> None:
+    """Accept an EXL3 target only when quantization is confined to routed experts.
+
+    The drafter reads the target's hidden states and the selected layers' KV and
+    compressed index entries, and the Engram tables feed every token. EXL3 may
+    only cover routed experts; anything else would hand the drafter dequantized
+    approximations that neither it nor the target attention path was built for.
+    """
+    quant_config = target.model_arch_config.quantization_config
+    if not isinstance(quant_config, dict):
+        raise ValueError("DFly EXL3 target requires a checkpoint quantization_config")
+    if quant_config.get("quant_method") != "exl3":
+        raise ValueError(
+            "DFly EXL3 target requires quant_method='exl3', got "
+            f"{quant_config.get('quant_method')!r}"
+        )
+    storage = quant_config.get("tensor_storage") or {}
+    if not storage:
+        # config.json carries only the summary record; the per-module map lives
+        # beside it in quantization_config.json.
+        detail = get_hf_file_to_dict(
+            "quantization_config.json",
+            target.model,
+            revision=getattr(target.hf_config, "_commit_hash", None),
+        )
+        if isinstance(detail, dict):
+            storage = detail.get("tensor_storage") or {}
+    if not storage:
+        raise ValueError("DFly EXL3 target requires a non-empty tensor_storage map")
+    stray = sorted(
+        name for name in storage if ".mlp.experts." not in name
+    )
+    if stray:
+        raise ValueError(
+            "DFly EXL3 targets may quantize only routed experts; the checkpoint "
+            f"quantizes {len(stray)} other tensors, e.g. {', '.join(stray[:4])}"
+        )
 
 
 def _derive_dfly_config(
@@ -252,11 +292,16 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
         if str(target.dtype) != "torch.bfloat16":
             raise ValueError("DFly requires a BF16 target dtype")
         checkpoint_quantized = target.quantization in ("fp8", "compressed-tensors")
+        exl3_quantized = target.quantization == "exl3"
         if checkpoint_quantized:
             _validate_dfly_quantization(target.model_arch_config.quantization_config)
         elif target.quantization == "modelopt_fp4":
             # ModelOpt NVFP4 target; its exclude list keeps the draft layers BF16
             pass
+        elif exl3_quantized:
+            # An experts-only EXL3 target leaves the draft layers, their target
+            # KV/index reads and the Engram tables in checkpoint dtype.
+            _validate_dfly_exl3_target(target)
         elif target.quantization is not None:
             from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
             from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -274,13 +319,20 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
                     "blockwise FP8 checkpoints, or online MoE-only fp8_per_block "
                     "quantization"
                 )
-        if checkpoint_quantized:
+        if checkpoint_quantized or exl3_quantized:
             if draft.quantization != target.quantization or spec.quantization not in (
                 None,
                 target.quantization,
             ):
                 raise ValueError("DFly must use the checkpoint's quantization")
-            _validate_dfly_quantization(draft.model_arch_config.quantization_config)
+            if checkpoint_quantized:
+                _validate_dfly_quantization(
+                    draft.model_arch_config.quantization_config
+                )
+            else:
+                # Same storage map as the target: experts-only was verified above,
+                # so every draft tensor loads unquantized.
+                _validate_dfly_exl3_target(draft)
         elif draft.quantization is not None or spec.quantization is not None:
             raise ValueError("DFly does not support quantized draft weights")
         parallel = spec.target_parallel_config
