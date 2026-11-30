@@ -1438,7 +1438,10 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             ext = _load_exl3_ext()
             device = layer.w13_trellis.device
             bits = int(self.quant_config.bits)
-            topk = 8
+            # The capturable path runs one mgemm per token with exactly top-k
+            # slots, so the layer routing width is the only shape to prime.
+            topk = int(getattr(layer, "top_k", 8))
+            slot_counts = (topk,)
             ptrs = lambda ptr, count: torch.tensor(
                 [ptr] * count, dtype=torch.int64, device=device
             )
@@ -1452,29 +1455,40 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 mcg = getattr(layer, f"{group}_mcg")
                 mul1 = getattr(layer, f"{group}_mul1")
                 t0 = trellis.exl3_tensors[(0, shard_id)]
-                x = torch.zeros((1, topk, k), dtype=torch.float16, device=device)
-                out = torch.empty((topk, topk, n), dtype=torch.float16, device=device)
-                x_had = torch.empty((topk, topk, k), dtype=torch.float16, device=device)
-                ext.exl3_mgemm(
-                    x,
-                    ptrs(t0.data_ptr(), topk),
-                    out,
-                    ptrs(suh.exl3_tensors[(0, shard_id)].data_ptr(), topk),
-                    x_had,
-                    ptrs(svh.exl3_tensors[(0, shard_id)].data_ptr(), topk),
-                    None,
-                    None,
-                    bits,
-                    -1,
-                    (0, shard_id) in mcg.exl3_tensors,
-                    (0, shard_id) in mul1.exl3_tensors,
-                    -1,
-                    -1,
-                    0,
-                    1,
-                    None,
-                    None,
-                )
+                suh0 = suh.exl3_tensors[(0, shard_id)]
+                svh0 = svh.exl3_tensors[(0, shard_id)]
+                has_mcg = (0, shard_id) in mcg.exl3_tensors
+                has_mul1 = (0, shard_id) in mul1.exl3_tensors
+                for slots in slot_counts:
+                    x = torch.zeros(
+                        (1, slots, k), dtype=torch.float16, device=device
+                    )
+                    out = torch.empty(
+                        (slots, slots, n), dtype=torch.float16, device=device
+                    )
+                    x_had = torch.empty(
+                        (slots, slots, k), dtype=torch.float16, device=device
+                    )
+                    ext.exl3_mgemm(
+                        x,
+                        ptrs(t0.data_ptr(), slots),
+                        out,
+                        ptrs(suh0.data_ptr(), slots),
+                        x_had,
+                        ptrs(svh0.data_ptr(), slots),
+                        None,
+                        None,
+                        bits,
+                        -1,
+                        has_mcg,
+                        has_mul1,
+                        -1,
+                        -1,
+                        0,
+                        1,
+                        None,
+                        None,
+                    )
             logger.info_once("EXL3 decode shapes pre-tuned for CUDA graph capture")
         except Exception as exc:  # pragma: no cover - diagnostic only
             logger.warning("EXL3 decode pre-tune skipped: %s", exc)
@@ -1626,35 +1640,41 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             dtype=torch.float32,
             device=x.device,
         )
-        # Single-token decode: one row per routing slot, one matrix per slot,
-        # fixed shape for a fixed top-k. This is the capturable form.
-        if torch.cuda.is_current_stream_capturing() and ids.shape[0] != 1:
-            raise RuntimeError(
-                "EXL3 MoE graph capture only covers single-token decode; "
-                f"got {int(ids.shape[0])} tokens"
-            )
-        if ids.shape[0] == 1:
-            slot_ids = ids[0]
-            slots = int(slot_ids.numel())
-            # The kernel reads a dense (1, S, K) buffer, so the repeated input
-            # must be materialised (expand would keep a zero stride).
-            rows = x_2d.expand(slots, -1).contiguous().unsqueeze(0)
-            gate = self._bundle_by_ids(layer, "w13", "w1", slot_ids, rows)
-            up = self._bundle_by_ids(layer, "w13", "w3", slot_ids, rows)
-            if swiglu_limit > 0:
-                hidden = torch.clamp(
-                    torch.nn.functional.silu(gate), max=swiglu_limit
-                ) * torch.clamp(up, -swiglu_limit, swiglu_limit)
-            else:
-                hidden = torch.nn.functional.silu(gate) * up
-            down = self._bundle_by_ids(
-                layer, "w2", "w2", slot_ids, hidden.unsqueeze(0)
-            )
-            valid = (slot_ids >= 0).unsqueeze(-1).to(down.dtype)
-            output[0] = (
-                (down * valid * weights[0].unsqueeze(-1))
-                .to(torch.float32)
-                .sum(0)
+        # Slot form: one row per routing slot, one matrix per slot, fixed shape
+        # for a fixed token count and top-k. Decode uses it for the speedup;
+        # graph capture additionally requires it, because the grouped form
+        # below reads segment bounds back to the host.
+        if torch.cuda.is_current_stream_capturing() or ids.shape[0] == 1:
+            # One mgemm per token row: K slots, fixed shape for a fixed top-k.
+            # Folding all rows into one mgemm would size its diagonal buffers
+            # as (rows*K)**2, and the grouped form below reads segment bounds
+            # back to the host, which a capture stream cannot do.
+            results = []
+            for row in range(int(ids.shape[0])):
+                slot_ids = ids[row]
+                slots = int(slot_ids.numel())
+                # The kernel reads a dense (1, S, K) buffer, so the repeated
+                # input must be materialised (expand would keep a zero stride).
+                rows = x_2d[row : row + 1].expand(slots, -1).contiguous().unsqueeze(0)
+                gate = self._bundle_by_ids(layer, "w13", "w1", slot_ids, rows)
+                up = self._bundle_by_ids(layer, "w13", "w3", slot_ids, rows)
+                if swiglu_limit > 0:
+                    hidden = torch.clamp(
+                        torch.nn.functional.silu(gate), max=swiglu_limit
+                    ) * torch.clamp(up, -swiglu_limit, swiglu_limit)
+                else:
+                    hidden = torch.nn.functional.silu(gate) * up
+                down = self._bundle_by_ids(
+                    layer, "w2", "w2", slot_ids, hidden.unsqueeze(0)
+                )
+                valid = (slot_ids >= 0).unsqueeze(-1).to(down.dtype)
+                results.append(
+                    (down * valid * weights[row].unsqueeze(-1))
+                    .to(torch.float32)
+                    .sum(0)
+                )
+            output = (
+                results[0].unsqueeze(0) if len(results) == 1 else torch.stack(results)
             )
             output = output.reshape(*original_shape, output.shape[-1])
             return output if output.dtype == original_dtype else output.to(original_dtype)
