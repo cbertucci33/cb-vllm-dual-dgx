@@ -22,6 +22,6 @@ bm.get_model_params = lambda config: (512, 16, 1536, 3072)
 args = argparse.Namespace(
     model="/models/Hy4-flash-FP8", tp_size=2, enable_expert_parallel=False,
     dtype="fp8_w8a8", use_deep_gemm=False, save_dir="/out", seed=0,
-    batch_size=[1, 2, 4, 8], tune=True, trust_remote_code=True, model_prefix=None,
+    batch_size=list(range(1, 17)), tune=True, trust_remote_code=True, model_prefix=None,
 )
 bm.main(args)
