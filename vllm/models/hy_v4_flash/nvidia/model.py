@@ -152,6 +152,12 @@ class HYV4FlashModel(HYV4FlashModelMixin, HYV4Model):
             layer_id - 1: index
             for index, layer_id in enumerate(self.config.engram_layer_ids)
         }
+        # The hashes are known from the token ids at the top of the step, so the
+        # disk-backed rows can be staged while the earlier layers compute instead
+        # of draining the queue inside each engram layer.
+        host_hashes = hashes.cpu()
+        for index, layer_id in enumerate(self.config.engram_layer_ids):
+            self.layers[layer_id - 1].engram_layer.prefetch_hashes(host_hashes[index])
         fused = self.uses_fused_ihc()
         carry: IHCCarry | None = None
         for index in range(self.start_layer, self.end_layer):
