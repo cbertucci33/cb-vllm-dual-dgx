@@ -152,13 +152,17 @@ class LogitsProcessor(PluggableLayer):
             and hidden_states.device.type == "cuda"
             and hidden_states.dtype == torch.bfloat16
             and embedding_bias is None
-            and (self.head_dtype is None or self.head_dtype == torch.bfloat16)
+            and self.head_dtype in (None, torch.bfloat16, torch.float32)
             and lm_head.weight.dtype == torch.bfloat16
             and lm_head.weight.is_contiguous()
         ):
             from vllm.model_executor.kernels.linear.triton_head_gemv import head_gemv
 
-            gemv_out = head_gemv(lm_head.weight, hidden_states[0])
+            gemv_out = head_gemv(
+                lm_head.weight,
+                hidden_states[0],
+                out_dtype=self.head_dtype or torch.bfloat16,
+            )
             if gemv_out is not None:
                 return gemv_out.unsqueeze(0)
         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
