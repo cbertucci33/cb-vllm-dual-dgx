@@ -6,6 +6,7 @@ from collections.abc import Iterable
 
 import mmap
 import os
+import threading
 import time
 
 import numpy as np
@@ -350,6 +351,7 @@ class FlashEmbeddingDisk(FlashEmbedding):
         self._fds: dict[str, int] = {}
         self._verified = False
         self._bound = False
+        self._prefetched = None
         logger.info(
             "Flash Engram disk table: %d rows x %d, dtype=%s",
             self.vocab_end - self.vocab_start,
@@ -515,6 +517,59 @@ class FlashEmbeddingDisk(FlashEmbedding):
             )
             begin = stop + 1
 
+    def prefetch(self, host_hashes: torch.Tensor) -> None:
+        """Start this step's row reads before the layer that needs them."""
+        self._ensure_bound()
+        flat = host_hashes.flatten()
+        valid = (flat >= self.vocab_start) & (flat < self.vocab_end)
+        uids = torch.unique(flat[valid])
+        count = int(uids.numel())
+        row_bytes = self._source[2]
+        weight_bytes = torch.zeros((count + 1, row_bytes), dtype=torch.uint8, pin_memory=True)
+        scale_bytes = None
+        if self.fp8:
+            scale_bytes = torch.zeros((count + 1, 2), dtype=torch.uint8, pin_memory=True)
+        mapped = torch.full_like(flat, count)
+        if count:
+            mapped[valid] = torch.searchsorted(uids, flat[valid]).to(mapped.dtype)
+
+        errors: list[BaseException] = []
+
+        def _work():
+            try:
+                if count:
+                    self._read(self._source, uids, weight_bytes[:count])
+                    if self.fp8:
+                        self._read(self._scale_source, uids, scale_bytes[:count])
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        thread = threading.Thread(target=_work, name='engram-prefetch', daemon=True)
+        self._prefetched = (
+            thread, errors, weight_bytes, scale_bytes, mapped, count, host_hashes.shape
+        )
+        thread.start()
+
+    def _take_prefetch(self, hashes: torch.Tensor):
+        ready = self._prefetched
+        if ready is None:
+            return None
+        thread, errors, weight_bytes, scale_bytes, mapped, count, shape = ready
+        self._prefetched = None
+        thread.join()
+        if shape != hashes.shape:
+            return None
+        if errors:
+            raise RuntimeError('Engram prefetch read failed') from errors[0]
+        device = hashes.device
+        weight = weight_bytes.to(device, non_blocking=True)
+        weight = weight.view(torch.float8_e4m3fn if self.fp8 else torch.bfloat16)
+        table = weight.view(count + 1, self.dim)
+        scales = None
+        if self.fp8:
+            scales = scale_bytes.to(device, non_blocking=True).view(torch.bfloat16).view(count + 1)
+        return table, scales, mapped.to(device), count
+
     def stage(self, hashes: torch.Tensor):
         """Read the rows these hashes name into pinned staging.
 
@@ -522,6 +577,9 @@ class FlashEmbeddingDisk(FlashEmbedding):
         table (the last row is zeros for invalid hashes), per-row FP8 scales or
         None, ids remapped to [0, count] and the count to use as vocab_end.
         """
+        prefetched = self._take_prefetch(hashes)
+        if prefetched is not None:
+            return prefetched
         self._ensure_bound()
         flat = hashes.flatten()
         valid = (flat >= self.vocab_start) & (flat < self.vocab_end)
@@ -663,6 +721,14 @@ class FlashEngram(nn.Module):
             raise ValueError(f"Flash Engram weight shape mismatch: {name}")
         parameter.copy_(value)
         return target, index
+
+    @eager_break_during_capture
+    def prefetch_hashes(self, host_hashes) -> None:
+        """Stage this step's rows ahead of the layer that consumes them."""
+        if not self.disk_offload:
+            return
+        local = self.multi_head_embedding
+        local.prefetch(host_hashes[:, local.head_start : local.head_end])
 
     @eager_break_during_capture
     def _stage_rows(self, local, hashes):
