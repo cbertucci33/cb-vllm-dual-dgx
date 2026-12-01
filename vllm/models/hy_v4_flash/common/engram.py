@@ -546,7 +546,13 @@ class FlashEmbeddingDisk(FlashEmbedding):
 
         thread = threading.Thread(target=_work, name='engram-prefetch', daemon=True)
         self._prefetched = (
-            thread, errors, weight_bytes, scale_bytes, mapped, count, host_hashes.shape
+            thread,
+            errors,
+            weight_bytes,
+            scale_bytes,
+            mapped.view_as(host_hashes),
+            count,
+            host_hashes.shape,
         )
         thread.start()
 
