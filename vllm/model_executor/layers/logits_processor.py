@@ -144,6 +144,23 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Project hidden states through the lm_head, honoring head_dtype."""
+        # M=1 is a pure weight-streaming problem: the speculative drafter reads the
+        # whole head once per proposed token. cuBLAS picks a GEMM kernel that reaches
+        # ~180 GB/s here; a one-row-per-program Triton GEMV reaches ~252 GB/s on GB10.
+        if (
+            hidden_states.shape[0] == 1
+            and hidden_states.device.type == "cuda"
+            and hidden_states.dtype == torch.bfloat16
+            and embedding_bias is None
+            and (self.head_dtype is None or self.head_dtype == torch.bfloat16)
+            and lm_head.weight.dtype == torch.bfloat16
+            and lm_head.weight.is_contiguous()
+        ):
+            from vllm.model_executor.kernels.linear.triton_head_gemv import head_gemv
+
+            gemv_out = head_gemv(lm_head.weight, hidden_states[0])
+            if gemv_out is not None:
+                return gemv_out.unsqueeze(0)
         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias
