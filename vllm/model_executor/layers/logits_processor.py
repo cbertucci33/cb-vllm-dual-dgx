@@ -153,6 +153,7 @@ class LogitsProcessor(PluggableLayer):
             and hidden_states.dtype == torch.bfloat16
             and embedding_bias is None
             and self.head_dtype in (None, torch.bfloat16, torch.float32)
+            and getattr(lm_head, "weight", None) is not None
             and lm_head.weight.dtype == torch.bfloat16
             and lm_head.weight.is_contiguous()
         ):
