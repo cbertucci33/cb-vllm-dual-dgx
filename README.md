@@ -10,6 +10,7 @@ Single Node
 - Ling 3.2 Air
 - Qwen 3.8 Flash Next
 - LFM 3 Omni
+
 Dual Node
 - Hy4 Flash
 
