@@ -10,6 +10,7 @@ from transformers import Qwen3Config
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.logger import init_logger
+from vllm.model_executor.layers.draft_vocab import DraftVocab
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -101,7 +102,7 @@ class Qwen3Eagle3DecoderLayer(Qwen3DecoderLayer):
         hidden_states = self.hidden_norm(hidden_states)
         return hidden_states, residual
 
-    def forward(
+    def forward(  # type: ignore[override]
         self,
         positions: torch.Tensor,
         embeds: torch.Tensor,
@@ -159,7 +160,9 @@ class Qwen3Eagle3Model(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        self.config = vllm_config.speculative_config.draft_model_config.hf_config
+        speculative_config = vllm_config.speculative_config
+        assert speculative_config is not None
+        self.config = speculative_config.draft_model_config.hf_config
         self.vocab_size = self.config.vocab_size
 
         # Get drafter's quantization config
@@ -210,6 +213,7 @@ class Qwen3Eagle3Model(nn.Module):
                 self.config, "target_hidden_size", self.config.hidden_size
             )
             self.fc_input_size = target_hidden_size * num_aux_features
+            self.input_norm: RMSNorm | None
             if self.norm_before_fc:
                 self.input_norm = RMSNorm(
                     self.fc_input_size,
@@ -282,7 +286,9 @@ class Qwen3Eagle3Model(nn.Module):
 class Eagle3Qwen3ForCausalLM(Qwen3ForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
-        self.config = vllm_config.speculative_config.draft_model_config.hf_config
+        speculative_config = vllm_config.speculative_config
+        assert speculative_config is not None
+        self.config = speculative_config.draft_model_config.hf_config
         # Ensure draft_vocab_size is set
         # default to the base vocab size when absent
         if getattr(self.config, "draft_vocab_size", None) is None:
@@ -309,23 +315,9 @@ class Eagle3Qwen3ForCausalLM(Qwen3ForCausalLM):
         self.logits_processor = LogitsProcessor(
             self.config.draft_vocab_size, scale=logit_scale
         )
-        target_vocab_size = vllm_config.model_config.get_vocab_size()
-        if self.config.draft_vocab_size != target_vocab_size:
-            self.draft_id_to_target_id = nn.Parameter(
-                torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
-                requires_grad=False,
-            )
-        else:
-            self.draft_id_to_target_id = None
-
-        self.use_parallel_drafting = vllm_config.speculative_config.parallel_drafting
-
-        if self.use_parallel_drafting:
-            self.register_buffer(
-                "mask_hidden",
-                torch.zeros(1, self.model.fc_input_size),
-                persistent=False,
-            )
+        self.draft_vocab = DraftVocab(self.logits_processor, self.config.vocab_size)
+        # Registers the parameter on this module for the weight loader.
+        self.draft_id_to_target_id = self.draft_vocab.draft_id_to_target_id
 
     def embed_input_ids(
         self,
@@ -335,7 +327,7 @@ class Eagle3Qwen3ForCausalLM(Qwen3ForCausalLM):
     ) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(
+    def forward(  # type: ignore[override]
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
@@ -348,25 +340,7 @@ class Eagle3Qwen3ForCausalLM(Qwen3ForCausalLM):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
-        logits = self.logits_processor(self.lm_head, hidden_states)
-        if self.draft_id_to_target_id is None:
-            assert logits.shape[1] == self.config.vocab_size, (
-                "Expected logits to have shape "
-                f"(*, {self.config.vocab_size}), but got {logits.shape}"
-            )
-            return logits
-
-        base = torch.arange(self.config.draft_vocab_size, device=logits.device)
-        targets = base + self.draft_id_to_target_id
-        logits_new = logits.new_full(
-            (
-                logits.shape[0],
-                self.config.vocab_size,
-            ),
-            float("-inf"),
-        )
-        logits_new[:, targets] = logits
-        return logits_new
+        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
 
     def combine_hidden_states(
         self,
@@ -394,7 +368,6 @@ class Eagle3Qwen3ForCausalLM(Qwen3ForCausalLM):
         model_weights = {}
         includes_draft_id_mapping = False
         includes_embed_tokens = False
-        includes_mask_hidden = False
         for name, loaded_weight in weights:
             if "t2d" in name:
                 continue
@@ -402,16 +375,11 @@ class Eagle3Qwen3ForCausalLM(Qwen3ForCausalLM):
                 name = name.replace("d2t", "draft_id_to_target_id")
                 includes_draft_id_mapping = True
             elif "mask_hidden" in name:
-                # Load mask_hidden directly into buffer
-                if not self.use_parallel_drafting:
-                    logger.warning(
-                        "mask_hidden found in weights but "
-                        "model is not configured for parallel drafting. "
-                        "Skipping loading mask_hidden."
-                    )
-                    continue
-                self.mask_hidden.copy_(loaded_weight.view(1, -1))
-                includes_mask_hidden = True
+                # P-EAGLE (parallel drafting) weight; not supported.
+                logger.warning(
+                    "mask_hidden found in weights but parallel drafting is "
+                    "not supported for EAGLE-3. Skipping loading mask_hidden."
+                )
                 continue
             elif "lm_head" not in name:
                 name = "model." + name
@@ -419,13 +387,6 @@ class Eagle3Qwen3ForCausalLM(Qwen3ForCausalLM):
                 includes_embed_tokens = True
             model_weights[name] = loaded_weight
             process_eagle_weight(self, name)
-
-        if not includes_mask_hidden and self.use_parallel_drafting:
-            raise ValueError(
-                "mask_hidden not found in weights but "
-                "model is configured for parallel drafting. "
-                "Please provide mask_hidden in the weights."
-            )
 
         orig_to_new_substr = {"mask_hidden": None}
         if not includes_draft_id_mapping:

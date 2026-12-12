@@ -11,6 +11,7 @@ from transformers import LlamaConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.logger import init_logger
+from vllm.model_executor.layers.draft_vocab import DraftVocab
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import QKVParallelLinear, ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -335,23 +336,9 @@ class Eagle3LlamaForCausalLM(_Eagle3LlamaForCausalLMBase):
         self.logits_processor = LogitsProcessor(
             self.config.draft_vocab_size, scale=logit_scale
         )
-        target_vocab_size = vllm_config.model_config.get_vocab_size()
-        if self.config.draft_vocab_size != target_vocab_size:
-            self.draft_id_to_target_id = nn.Parameter(
-                torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
-                requires_grad=False,
-            )
-        else:
-            self.draft_id_to_target_id = None
-
-        self.use_parallel_drafting = speculative_config.parallel_drafting
-
-        if self.use_parallel_drafting:
-            self.register_buffer(
-                "mask_hidden",
-                torch.zeros(1, self.model.fc_input_size),
-                persistent=False,
-            )
+        self.draft_vocab = DraftVocab(self.logits_processor, self.config.vocab_size)
+        # Registers the parameter on this module for the weight loader.
+        self.draft_id_to_target_id = self.draft_vocab.draft_id_to_target_id
 
     def embed_input_ids(
         self,
@@ -374,25 +361,7 @@ class Eagle3LlamaForCausalLM(_Eagle3LlamaForCausalLMBase):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
-        logits = self.logits_processor(self.lm_head, hidden_states)
-        if self.draft_id_to_target_id is None:
-            assert logits.shape[1] == self.config.vocab_size, (
-                "Expected logits to have shape "
-                f"(*, {self.config.vocab_size}), but got {logits.shape}"
-            )
-            return logits
-
-        base = torch.arange(self.config.draft_vocab_size, device=logits.device)
-        targets = base + self.draft_id_to_target_id
-        logits_new = logits.new_full(
-            (
-                logits.shape[0],
-                self.config.vocab_size,
-            ),
-            float("-inf"),
-        )
-        logits_new[:, targets] = logits
-        return logits_new
+        return self.draft_vocab.compute_logits(self.lm_head, hidden_states)
 
     def combine_hidden_states(
         self,
@@ -421,7 +390,6 @@ class Eagle3LlamaForCausalLM(_Eagle3LlamaForCausalLMBase):
         model_weights = {}
         includes_draft_id_mapping = False
         includes_embed_tokens = False
-        includes_mask_hidden = False
         for name, loaded_weight in weights:
             if "t2d" in name:
                 continue
@@ -429,16 +397,11 @@ class Eagle3LlamaForCausalLM(_Eagle3LlamaForCausalLMBase):
                 name = name.replace("d2t", "draft_id_to_target_id")
                 includes_draft_id_mapping = True
             elif "mask_hidden" in name:
-                # Load mask_hidden directly into buffer
-                if not self.use_parallel_drafting:
-                    logger.warning(
-                        "mask_hidden found in weights but "
-                        "model is not configured for parallel drafting. "
-                        "Skipping loading mask_hidden."
-                    )
-                    continue
-                self.mask_hidden.copy_(loaded_weight.view(1, -1))
-                includes_mask_hidden = True
+                # P-EAGLE (parallel drafting) weight; not supported.
+                logger.warning(
+                    "mask_hidden found in weights but parallel drafting is "
+                    "not supported for EAGLE-3. Skipping loading mask_hidden."
+                )
                 continue
             elif "lm_head" not in name:
                 name = "model." + name
@@ -446,13 +409,6 @@ class Eagle3LlamaForCausalLM(_Eagle3LlamaForCausalLMBase):
                 includes_embed_tokens = True
             model_weights[name] = loaded_weight
             process_eagle_weight(self, name)
-
-        if not includes_mask_hidden and self.use_parallel_drafting:
-            raise ValueError(
-                "mask_hidden not found in weights but "
-                "model is configured for parallel drafting. "
-                "Please provide mask_hidden in the weights."
-            )
 
         orig_to_new_substr = {"mask_hidden": None}
         if not includes_draft_id_mapping:

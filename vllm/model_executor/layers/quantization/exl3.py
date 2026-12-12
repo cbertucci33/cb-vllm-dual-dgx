@@ -3,7 +3,7 @@
 
 """EXL3 (ExLlamaV3 trellis) quantization support.
 
-Rank-sliced routed-expert checkpoints use Sparkinfer's planned full-rotation
+Rank-sliced routed-expert checkpoints expose the same per-expert tensors
 Trellis MoE API for every supported batch shape. Generic dense and
 non-rank-sliced MoE checkpoints use the bit-faithful
 ``exllamav3_ext.exl3_gemm`` path. Every logical checkpoint matrix is dispatched
@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import json
 import os
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import regex as re
@@ -69,8 +71,6 @@ _MCG_SENTINEL = 0xCBAC1FED
 _MUL1_SENTINEL = 0x83DCD12D
 _HADAMARD_BLOCK = 128
 _EXL3_EXT: Any | None = None
-_SPARKINFER_TRELLIS_API: Any | None = None
-_RANK_SLICED_RUNTIMES: dict[tuple[Any, ...], dict[str, Any]] = {}
 _NEXT_RUNTIME_SCOPE_ID = 0
 
 
@@ -78,88 +78,9 @@ _NEXT_RUNTIME_SCOPE_ID = 0
 # row count an EXL3 rank-sliced MoE layer can be CUDA-graph captured at. A
 # capture-size selector may read this to align its sizes with the backend
 # instead of failing at capture time.
-MIN_CAPTURABLE_TRELLIS_M = 1
-
 # Target execution also reaches m=1..3 during profiling and small-batch decode.
 # Keep every supported row count on the native path by default; operators may
 # still raise the threshold explicitly as a diagnostic kill switch.
-_DEFAULT_TRELLIS_MIN_M = MIN_CAPTURABLE_TRELLIS_M
-
-
-def _is_draft_layer(layer: Any) -> bool:
-    """True for a rank-sliced MTP/nextn/eagle draft MoE layer.
-
-    The role is stamped (``exl3_is_draft = True``) on every draft-owned module
-    by ``load_eagle_model`` at draft construction, which is the single funnel
-    every speculator draft passes through. It is NOT inferable here: a
-    GLM-5.2-style MTP head is an extra decoder layer named exactly like a
-    target layer (``model.layers.78.*`` with ``num_hidden_layers = 78``), and
-    this function runs at plan/capture/forward time, when
-    ``set_current_vllm_config`` has already exited and
-    ``get_current_vllm_config_or_none()`` returns None -- so both name and
-    layer-index inference silently fail. The substring fallback below covers
-    drafts built outside ``load_eagle_model``.
-    """
-    stamped = getattr(layer, "exl3_is_draft", None)
-    if stamped is not None:
-        return bool(stamped)
-    name = str(getattr(layer, "layer_name", "") or getattr(layer, "prefix", ""))
-    return any(
-        token in name
-        for token in (".mtp", "mtp.", "nextn", "eagle", "draft", "speculator")
-    )
-
-
-def _runtime_owner_token(quant_config: Any, layer: Any) -> tuple[int, bool]:
-    """Runtime-cache owner identity: (config scope, is_draft).
-
-    Adding the role makes target/draft isolation independent of whether the model
-    file happened to mint a separate quant config.
-    """
-    return (_runtime_scope_id(quant_config), _is_draft_layer(layer))
-
-
-def _runtime_scope_id(quant_config: Any) -> int:
-    """Stable identity for the model that owns a rank-sliced runtime.
-
-    A cached runtime owns mutable Trellis and prefill scratch, so an entry must
-    never be shared across models. A target MoE
-    layer and a rank-sliced MTP draft layer have identical shapes, topk and
-    planner settings -- both read ``max_num_batched_tokens`` from the same
-    scheduler config -- so a shape-only key makes the draft reuse the target's
-    scratch. That defeats the target/draft resource isolation their
-    independently captured CUDA graphs rely on.
-
-    Scoping by the owning quant config is deliberately coarser than per-layer:
-    the draft is built with its own ``Exl3Config`` while every layer of one model
-    shares a single config, so each model gets exactly one runtime. The prefill
-    arena alone is ~1 GiB, so per-layer runtimes would cost tens of GiB per rank
-    on a 75+ layer model and are not affordable.
-    """
-    global _NEXT_RUNTIME_SCOPE_ID
-    scope = getattr(quant_config, "_exl3_runtime_scope_id", None)
-    if scope is not None:
-        return scope
-    scope = _NEXT_RUNTIME_SCOPE_ID
-    _NEXT_RUNTIME_SCOPE_ID += 1
-    try:
-        quant_config._exl3_runtime_scope_id = scope  # noqa: SLF001
-    except AttributeError:
-        # Frozen/slotted config: fall back to object identity. Configs live for
-        # the process lifetime, so reuse-after-GC aliasing is not a concern here.
-        return id(quant_config)
-    return scope
-
-
-_RANK_SLICED_FORMAT = "exl3-trellis"
-_RANK_SLICED_WEIGHT_RE = re.compile(
-    r"^(?P<prefix>.+)\.rank(?P<rank>\d+)\."
-    r"(?P<field>trellis|suh|svh|mcg|mul1)$"
-)
-
-ShardId = str | int | tuple[int, ...] | None
-
-
 def _load_exl3_ext() -> Any:
     """Load the existing ExLlamaV3 extension only from an actual CUDA call."""
 
@@ -194,43 +115,6 @@ def _load_exl3_ext() -> Any:
         )
     _EXL3_EXT = ext
     return ext
-
-
-def _load_sparkinfer_trellis() -> Any:
-    """Resolve the public planned Trellis MoE API lazily."""
-
-    global _SPARKINFER_TRELLIS_API
-    if _SPARKINFER_TRELLIS_API is not None:
-        return _SPARKINFER_TRELLIS_API
-    try:
-        from sparkinfer.moe import trellis_moe
-    except Exception as exc:
-        raise RuntimeError(
-            "Rank-sliced EXL3 requires sparkinfer.moe.trellis_moe. Install "
-            "a Sparkinfer build containing the planned full-rotation API."
-        ) from exc
-    _SPARKINFER_TRELLIS_API = trellis_moe
-    return trellis_moe
-
-
-def _positive_env_int(name: str, default: int) -> int:
-    # An env var that is present but blank means "unset". Compose and Kubernetes
-    # both render an unset variable as the empty string, so int("") would abort
-    # engine startup with a bare
-    #   ValueError: invalid literal for int() with base 10: ''
-    # that names neither the variable nor the fix.
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        raise ValueError(
-            f"{name} must be a positive integer or unset, got {raw!r}"
-        ) from None
-    if value <= 0:
-        raise ValueError(f"{name} must be positive, got {value}")
-    return value
 
 
 @torch.library.custom_op(
@@ -287,6 +171,18 @@ def _exl3_gemm_fake(
     )
 
 
+# --- temporary diagnostics: per-module post-load tracing ---
+_EXL3_TRACE_ENABLED = os.environ.get("VLLM_EXL3_TRACE") == "1"
+_EXL3_TRACE_COUNT = 0
+
+def _exl3_trace(label: str) -> None:
+    global _EXL3_TRACE_COUNT
+    if not _EXL3_TRACE_ENABLED:
+        return
+    _EXL3_TRACE_COUNT += 1
+    if _EXL3_TRACE_COUNT % 250 == 0:
+        logger.info("exl3 post-load: %d modules (%s)", _EXL3_TRACE_COUNT, label)
+
 class Exl3Config(QuantizationConfig):
     """Configuration for modern and legacy EXL3 trellis checkpoints."""
 
@@ -297,6 +193,7 @@ class Exl3Config(QuantizationConfig):
         codebook: str | None = None,
         version: str | None = None,
         tensor_storage: dict[str, Any] | None = None,
+        prefix_aliases: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.bits = bits
@@ -304,8 +201,11 @@ class Exl3Config(QuantizationConfig):
         self.codebook = codebook
         self.version = version
         self.tensor_storage = tensor_storage or {}
+        self.prefix_aliases = prefix_aliases or {}
         self._eager_checked = False
         self.rank_sliced_metadata: dict[str, Any] | None = None
+        self._index_prefixes: dict[str, set[str]] | None = None
+        self._index_aliases: dict[str, str] | None = None
 
     def get_name(self) -> QuantizationMethods:
         return "exl3"
@@ -331,6 +231,7 @@ class Exl3Config(QuantizationConfig):
             codebook=config.get("codebook"),
             version=config.get("version"),
             tensor_storage=config.get("tensor_storage"),
+            prefix_aliases=config.get("prefix_aliases"),
         )
 
     @classmethod
@@ -488,6 +389,10 @@ class Exl3Config(QuantizationConfig):
             )
 
     def _require_enforce_eager(self) -> None:
+        if os.environ.get("VLLM_EXL3_ALLOW_GRAPHS") == "1":
+            # Opt-in: the decode path pre-tunes the shapes it captures, so the
+            # autotune that made eager mandatory has already run.
+            return
         if self.rank_sliced_metadata is not None:
             # The routed-expert path is eagerly planned before graph capture.
             return
@@ -532,17 +437,16 @@ class Exl3Config(QuantizationConfig):
             return BaseKVCacheMethod(self)
         return None
 
-    def _storage_entry(self, prefix: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _storage_candidates(prefix: str) -> list[str]:
         candidates = [prefix]
         if prefix.startswith("model."):
             candidates.append(prefix.removeprefix("model."))
         else:
             candidates.append(f"model.{prefix}")
 
-        # Multimodal wrappers often add an extra `model` or `language_model`
-        # segment relative to vLLM's text-only module — interior
-        # (`model.language_model.layers...`) or leading
-        # (`language_model.lm_head`), so leading segments collapse too.
+        # Multimodal wrappers add or drop a leading model/language_model
+        # segment relative to vLLM text-only module paths.
         parts = prefix.split(".")
         for removable in ("model", "language_model"):
             for idx in range(0, len(parts) - 1):
@@ -552,16 +456,100 @@ class Exl3Config(QuantizationConfig):
                 candidates.extend((collapsed, f"model.{collapsed}"))
                 if collapsed.startswith("model."):
                     candidates.append(collapsed.removeprefix("model."))
+        return list(dict.fromkeys(candidates))
 
-        for candidate in dict.fromkeys(candidates):
+    def _storage_entry(self, prefix: str) -> dict[str, Any] | None:
+        alias = self.prefix_aliases.get(prefix)
+        if alias:
+            entry = self.tensor_storage.get(alias)
+            if entry is not None:
+                return entry
+        candidates = self._storage_candidates(prefix)
+        for candidate in candidates:
             entry = self.tensor_storage.get(candidate)
             if entry is not None:
                 return entry
-        return None
+        return self._index_entry(candidates)
 
+    def _checkpoint_index(self) -> dict[str, set[str]]:
+        # Tensor field names per module prefix, from the shard index.
+        # The converter manifest can omit modules that are quantized in the
+        # shards (multimodal towers, adapters). The index says what the
+        # checkpoint actually stores, so it decides whether a layer is EXL3.
+        if self._index_prefixes is not None:
+            return self._index_prefixes
+        prefixes: dict[str, set[str]] = {}
+        weight_map: dict[str, str] = {}
+        try:
+            vllm_config = get_current_vllm_config_or_none()
+            model_path = (
+                getattr(vllm_config.model_config, "model", None)
+                if vllm_config is not None
+                else None
+            )
+            if model_path:
+                index_path = Path(model_path) / "model.safetensors.index.json"
+                if index_path.is_file():
+                    weight_map = json.loads(index_path.read_text()).get(
+                        "weight_map", {}
+                    )
+        except Exception:
+            weight_map = {}
+        for name in weight_map:
+            leaf = name.rsplit(".", 1)[-1]
+            if leaf not in ("trellis", "suh", "svh", "su", "sv", "mcg", "mul1"):
+                continue
+            prefixes.setdefault(name.rsplit(".", 1)[0], set()).add(leaf)
+        aliases: dict[str, str] = {}
+        for prefix in prefixes:
+            parent, _, leaf = prefix.rpartition(".")
+            if parent and leaf.isdigit() and parent not in aliases:
+                aliases[parent] = prefix
+        self._index_aliases = aliases
+        self._index_prefixes = prefixes
+        return prefixes
+
+    def _index_entry(self, candidates: list[str]) -> dict[str, Any] | None:
+        index = self._checkpoint_index()
+        if not index:
+            return None
+        # vLLM renames some modules on load (a Sequential adapter at
+        # linear_proj.0 becomes linear_proj.linear_fc1, for example).
+        # The shard index keeps the checkpoint name, so a numeric leaf
+        # is aliased to its container and that path is tried too.
+        aliases = self._index_aliases or {}
+        # A renamed submodule is matched through its container: the
+        # adapter at linear_proj.0 arrives as linear_proj.linear_fc1.
+        extended = list(candidates)
+        for candidate in candidates:
+            parent = candidate.rsplit(".", 1)[0] if "." in candidate else None
+            if parent and parent not in extended:
+                extended.append(parent)
+        for candidate in extended:
+            leaves = index.get(candidate)
+            if leaves is None:
+                alias = aliases.get(candidate)
+                leaves = index.get(alias) if alias else None
+            if leaves:
+                return {
+                    "quant_format": "exl3",
+                    "stored_tensors": {
+                        f"{candidate}.{leaf}": {} for leaf in sorted(leaves)
+                    },
+                }
+        return None
     def _is_exl3_prefix(self, prefix: str) -> bool:
         entry = self._storage_entry(prefix)
-        return entry is not None and entry.get("quant_format") == "exl3"
+        if entry is None:
+            return False
+        if entry.get("quant_format") == "exl3":
+            return True
+        # A stored trellis is proof on its own: manifests written by
+        # the converter can omit the format flag on added entries.
+        return any(
+            name.endswith(".trellis")
+            for name in entry.get("stored_tensors", {})
+        )
 
     def _linear_prefix_is_exl3(self, prefix: str) -> bool:
         if self._is_exl3_prefix(prefix):
@@ -734,6 +722,7 @@ class Exl3LinearMethod(LinearMethodBase):
             layer.register_parameter(name, param)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        _exl3_trace("linear")
         self._materialize_legacy_hadamard(layer)
         missing: list[str] = []
         for attr in ("suh", "svh", "trellis"):
@@ -1193,6 +1182,14 @@ def _exl3_moe_weight_loader(
 _exl3_moe_weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]
 
 
+# Rows per expert at which the grouped reconstruct tier pays for itself.
+# Reconstruct expands an expert's packed trellis into an fp16 slab, so it moves
+# roughly six times the weight bytes the direct trellis GEMM reads. That is a
+# loss until a group has enough rows to be compute-bound rather than
+# bandwidth-bound; below this the per-expert path is cheaper.
+_RECON_MIN_ROWS = 256
+
+
 class Exl3MoEMethod(FusedMoEMethodBase):
     """Correctness MoE path: route, then use three dense EXL3 GEMMs/expert."""
 
@@ -1282,6 +1279,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 )
 
     def process_weights_after_loading(self, layer: RoutedExperts) -> None:
+        _exl3_trace("moe")
         required = {"w13": ("w1", "w3"), "w2": ("w2",)}
         missing: list[str] = []
         for prefix, shard_ids in required.items():
@@ -1301,18 +1299,199 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         if self.quant_config.rank_sliced_metadata is None:
             self._shard_tensors_for_tensor_parallel(layer)
         device = layer.w13_trellis.device
+        # Expert tensors of one projection share a shape, so a single stacked
+        # transfer replaces one .to()/.contiguous() per expert. On a full model
+        # the per-tensor form issues roughly a million tiny copies and stalls
+        # startup for many minutes.
         for prefix in ("w13", "w2"):
             for attr in ("suh", "svh", "trellis", "mcg", "mul1"):
                 param = getattr(layer, f"{prefix}_{attr}")
-                for key, tensor in list(param.exl3_tensors.items()):
-                    param.exl3_tensors[key] = tensor.to(
+                items = list(param.exl3_tensors.items())
+                if not items:
+                    continue
+                shapes = {tensor.shape for _, tensor in items}
+                if len(shapes) == 1 and items[0][1].dim() > 0:
+                    stacked = torch.stack([tensor for _, tensor in items]).to(
                         device=device, non_blocking=True
-                    ).contiguous()
+                    )
+                    for index, (key, _) in enumerate(items):
+                        param.exl3_tensors[key] = stacked[index]
+                    param._exl3_stacked = stacked
+                else:
+                    for key, tensor in items:
+                        param.exl3_tensors[key] = tensor.to(
+                            device=device, non_blocking=True
+                        ).contiguous()
         self._validate_moe_shapes(layer)
+        # Every layer owns its tables; building them lazily would allocate and
+        # copy inside CUDA graph capture on the first replay.
+        for group, shard_id in (("w13", "w1"), ("w13", "w3"), ("w2", "w2")):
+            self._expert_ptr_table(layer, group, shard_id)
+        self._build_batch_recon(layer)
+        self._pretune_decode_shapes(layer)
+
+    def _build_batch_recon(self, layer: RoutedExperts) -> None:
+        """Per-layer constants for the grouped prefill tier.
+
+        The tier itself lives in exllamav3 (moe_batch_recon): it dequantises a
+        group of experts once, runs one batched GEMM per projection over the
+        group slab, and scatters in fixed expert order. Building it here means
+        prefill costs groups rather than experts in kernel launches.
+        """
+        layer._exl3_batch_recon = None
+        if self.quant_config.rank_sliced_metadata is not None:
+            return
+        try:
+            from exllamav3.modules.moe_batch_recon import BatchReconLayer
+        except Exception as exc:  # pragma: no cover - install-dependent
+            logger.warning_once("EXL3 grouped prefill tier unavailable: %s", exc)
+            return
+
+        count = int(layer.local_num_experts)
+        inter = int(layer.exl3_intermediate_size_per_partition)
+        hidden = int(layer.exl3_hidden_size)
+        # exllamav3 dims are (k, n, K) where K is the bitrate the trellis was
+        # packed at, not a row count: a trellis is [k/16, n/16, 16*K].
+        t13 = layer.w13_trellis.exl3_tensors[(0, "w1")]
+        t2 = layer.w2_trellis.exl3_tensors[(0, "w2")]
+        bitrate13 = int(t13.shape[2]) // 16
+        bitrate2 = int(t2.shape[2]) // 16
+        dims_g = (hidden, inter, bitrate13)
+        dims_u = (hidden, inter, bitrate13)
+        dims_d = (inter, hidden, bitrate2)
+        cb_g = self._codebook_flags(layer, "w13", "w1")
+        cb_u = self._codebook_flags(layer, "w13", "w3")
+        cb_d = self._codebook_flags(layer, "w2", "w2")
+        scales = {
+            "g": self._expert_scales(layer, "w13", "w1"),
+            "u": self._expert_scales(layer, "w13", "w3"),
+            "d": self._expert_scales(layer, "w2", "w2"),
+        }
+        activation = "silu"
+        limit = 0.0
+        if layer.activation == MoEActivation.SWIGLUSTEP:
+            limit = float(getattr(layer, "swiglu_limit", 0.0) or 0.0)
+        try:
+            recon = BatchReconLayer(
+                dims_g,
+                dims_u,
+                dims_d,
+                cb_g,
+                cb_u,
+                cb_d,
+                activation,
+                limit,
+                layer.w13_trellis.device,
+                scales,
+            )
+            recon.set_static_pointers(
+                self._expert_ptr_table(layer, "w13", "w1")[0],
+                self._expert_ptr_table(layer, "w13", "w3")[0],
+                self._expert_ptr_table(layer, "w2", "w2")[0],
+            )
+        except Exception as exc:  # pragma: no cover - config-dependent
+            logger.warning_once("EXL3 grouped prefill tier disabled: %s", exc)
+            return
+        layer._exl3_batch_recon = recon
+        logger.info_once(
+            "EXL3 grouped prefill tier ready: cap=%d max_rows=%d",
+            recon.cap,
+            recon.max_rows,
+        )
+
+    @staticmethod
+    def _codebook_flags(layer: RoutedExperts, group: str, shard_id: str):
+        mcg = getattr(layer, f"{group}_mcg").exl3_tensors
+        mul1 = getattr(layer, f"{group}_mul1").exl3_tensors
+        has_mcg = (0, shard_id) in mcg
+        has_mul1 = (0, shard_id) in mul1
+        return (has_mcg, has_mul1)
+
+    @staticmethod
+    def _expert_scales(layer: RoutedExperts, group: str, shard_id: str):
+        suh = getattr(layer, f"{group}_suh").exl3_tensors
+        svh = getattr(layer, f"{group}_svh").exl3_tensors
+        return (
+            [suh[(e, shard_id)] for e in range(int(layer.local_num_experts))],
+            [svh[(e, shard_id)] for e in range(int(layer.local_num_experts))],
+        )
 
         if self.quant_config.rank_sliced_metadata is not None:
-            self._prepare_rank_sliced_weights(layer)
+            # Rank-sliced payloads keep their per-expert tensors, so the same
+            # per-expert path below serves them.
             return
+
+
+    def _pretune_decode_shapes(self, layer: RoutedExperts) -> None:
+        """Prime the ext's autotune for the shapes decode will capture.
+
+        exl3_mgemm tunes with timing launches on first use; a graph replay
+        cannot run those. One dummy call per distinct shape on the first MoE
+        layer is enough because the shapes are identical across layers.
+        """
+        if os.environ.get("VLLM_EXL3_ALLOW_GRAPHS") != "1":
+            return
+        if getattr(self.quant_config, "_exl3_pretuned", False):
+            return
+        self.quant_config._exl3_pretuned = True
+        try:
+            ext = _load_exl3_ext()
+            device = layer.w13_trellis.device
+            bits = int(self.quant_config.bits)
+            # The capturable path runs one mgemm per token with exactly top-k
+            # slots, so the layer routing width is the only shape to prime.
+            topk = int(getattr(layer, "top_k", 8))
+            slot_counts = (topk,)
+            ptrs = lambda ptr, count: torch.tensor(
+                [ptr] * count, dtype=torch.int64, device=device
+            )
+            for group, shard_id, k, n in (
+                ("w13", "w1", int(layer.exl3_hidden_size), int(layer.exl3_intermediate_size_per_partition)),
+                ("w2", "w2", int(layer.exl3_intermediate_size_per_partition), int(layer.exl3_hidden_size)),
+            ):
+                trellis = getattr(layer, f"{group}_trellis")
+                suh = getattr(layer, f"{group}_suh")
+                svh = getattr(layer, f"{group}_svh")
+                mcg = getattr(layer, f"{group}_mcg")
+                mul1 = getattr(layer, f"{group}_mul1")
+                t0 = trellis.exl3_tensors[(0, shard_id)]
+                suh0 = suh.exl3_tensors[(0, shard_id)]
+                svh0 = svh.exl3_tensors[(0, shard_id)]
+                has_mcg = (0, shard_id) in mcg.exl3_tensors
+                has_mul1 = (0, shard_id) in mul1.exl3_tensors
+                for slots in slot_counts:
+                    x = torch.zeros(
+                        (1, slots, k), dtype=torch.float16, device=device
+                    )
+                    out = torch.empty(
+                        (slots, slots, n), dtype=torch.float16, device=device
+                    )
+                    x_had = torch.empty(
+                        (slots, slots, k), dtype=torch.float16, device=device
+                    )
+                    ext.exl3_mgemm(
+                        x,
+                        ptrs(t0.data_ptr(), slots),
+                        out,
+                        ptrs(suh0.data_ptr(), slots),
+                        x_had,
+                        ptrs(svh0.data_ptr(), slots),
+                        None,
+                        None,
+                        bits,
+                        -1,
+                        has_mcg,
+                        has_mul1,
+                        -1,
+                        -1,
+                        0,
+                        1,
+                        None,
+                        None,
+                    )
+            logger.info_once("EXL3 decode shapes pre-tuned for CUDA graph capture")
+        except Exception as exc:  # pragma: no cover - diagnostic only
+            logger.warning("EXL3 decode pre-tune skipped: %s", exc)
 
     def _validate_codebooks(self, layer: RoutedExperts) -> None:
         projections = {
@@ -1410,118 +1589,6 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                             f"projection={shard_id}"
                         )
 
-    @staticmethod
-    def _rank_sliced_backing(
-        layer: RoutedExperts,
-        param_name: str,
-    ) -> torch.Tensor:
-        param = getattr(layer, param_name)
-        backing = param.exl3_backing
-        if backing is None or not backing.is_contiguous():
-            raise RuntimeError(
-                f"rank-sliced EXL3 parameter {param_name} has no contiguous slab"
-            )
-        for (expert_id, shard_id), tensor in param.exl3_tensors.items():
-            shard_index = param.exl3_shard_ids.index(shard_id)
-            expected = (
-                backing[shard_index, expert_id]
-                if len(param.exl3_shard_ids) > 1
-                else backing[expert_id]
-            )
-            if tensor.data_ptr() != expected.data_ptr():
-                raise RuntimeError(
-                    "rank-sliced EXL3 expert payload lost its slab alias: "
-                    f"{param_name}[{expert_id},{shard_id}]"
-                )
-        return backing
-
-    @staticmethod
-    def _pointer_table(slab: torch.Tensor) -> torch.Tensor:
-        if slab.ndim < 2 or not slab[0].is_contiguous():
-            raise RuntimeError("EXL3 pointer-table rows must be contiguous")
-        step = slab.stride(0) * slab.element_size()
-        base = slab.data_ptr()
-        return torch.tensor(
-            [base + expert_id * step for expert_id in range(slab.shape[0])],
-            dtype=torch.int64,
-            device=slab.device,
-        )
-
-    @staticmethod
-    def _trellis_tile_config(hidden_size: int, intermediate_size: int):
-        if hidden_size % 128 or intermediate_size % 128:
-            raise ValueError(
-                "rank-sliced EXL3 full rotations require hidden and "
-                "intermediate dimensions divisible by 128"
-            )
-        if hidden_size % 256 == 0 and intermediate_size % 256 == 0:
-            return (64, 256, 64, 256)
-        return (64, 128, 64, 128)
-
-    def _prepare_rank_sliced_weights(self, layer: RoutedExperts) -> None:
-        api = _load_sparkinfer_trellis()
-        num_experts = int(layer.local_num_experts)
-        hidden_size = int(layer.exl3_hidden_size)
-        intermediate_size = int(layer.exl3_intermediate_size_per_partition)
-        bits = int(self.quant_config.bits or 0)
-        if float(bits) != self.quant_config.bits or bits not in (3, 4, 5, 6):
-            raise ValueError(
-                "rank-sliced EXL3 requires an integral 3/4/5/6 bitrate, got "
-                f"{self.quant_config.bits!r}"
-            )
-
-        w13 = self._rank_sliced_backing(layer, "w13_trellis")
-        w2 = self._rank_sliced_backing(layer, "w2_trellis")
-        gate_suh, up_suh = self._rank_sliced_backing(layer, "w13_suh")
-        gate_svh, up_svh = self._rank_sliced_backing(layer, "w13_svh")
-        down_suh = self._rank_sliced_backing(layer, "w2_suh")
-        down_svh = self._rank_sliced_backing(layer, "w2_svh")
-        expected_w13 = (
-            2,
-            num_experts,
-            hidden_size // 16,
-            intermediate_size // 16,
-            16 * bits,
-        )
-        expected_w2 = (
-            num_experts,
-            intermediate_size // 16,
-            hidden_size // 16,
-            16 * bits,
-        )
-        if tuple(w13.shape) != expected_w13 or tuple(w2.shape) != expected_w2:
-            raise ValueError(
-                "rank-sliced EXL3 slab geometry mismatch: "
-                f"w13={tuple(w13.shape)}, w2={tuple(w2.shape)}, "
-                f"expected={expected_w13}/{expected_w2}"
-            )
-
-        intermediate_rotations = torch.empty(
-            (num_experts, 3 * intermediate_size),
-            dtype=torch.float16,
-            device=w13.device,
-        )
-        intermediate_rotations[:, :intermediate_size].copy_(gate_svh)
-        intermediate_rotations[:, intermediate_size : 2 * intermediate_size].copy_(
-            up_svh
-        )
-        intermediate_rotations[:, 2 * intermediate_size :].copy_(down_suh)
-        tile_config = self._trellis_tile_config(hidden_size, intermediate_size)
-        marker = layer.w13_mcg.exl3_tensors[(0, "w1")]
-        layer.exl3_trellis_weights = api.prepare_weights(
-            w13,
-            w2,
-            gate_suh=gate_suh,
-            up_suh=up_suh,
-            intermediate_rotations=intermediate_rotations,
-            down_svh=down_svh,
-            codebook="mcg",
-            mcg=marker,
-            tile_config=tile_config,
-        )
-
-        layer.exl3_trellis_tile_config = tile_config
-
     def get_fused_moe_quant_config(
         self, layer: RoutedExperts
     ) -> FusedMoEQuantConfig | None:
@@ -1531,178 +1598,6 @@ class Exl3MoEMethod(FusedMoEMethodBase):
     @property
     def topk_indices_dtype(self) -> torch.dtype | None:
         return torch.long
-
-    def _rank_sliced_runtime(
-        self,
-        layer: RoutedExperts,
-        x: torch.Tensor,
-        topk_ids: torch.Tensor,
-    ) -> dict[str, Any]:
-        # Rank-sliced target and draft layers both reach small row counts during
-        # profiling, decode, and CUDA graph capture. Sparkinfer PR49 supports
-        # m=1, so every rank-sliced request remains on the planned Trellis path.
-        # Do not retain an ExLlamaV3 parity path for an incompatible range.
-        min_trellis_m = _positive_env_int(
-            "VLLM_EXL3_TRELLIS_MIN_M", _DEFAULT_TRELLIS_MIN_M
-        )
-        max_trellis_m = _positive_env_int("VLLM_EXL3_TRELLIS_MAX_M", 32)
-        block_m = _positive_env_int("VLLM_EXL3_TRELLIS_BLOCK_M", 8)
-        prefill_block_m = _positive_env_int("VLLM_EXL3_PREFILL_BLOCK_M", 64)
-        if min_trellis_m != MIN_CAPTURABLE_TRELLIS_M:
-            raise ValueError(
-                "rank-sliced EXL3 uses Sparkinfer Trellis for every row count; "
-                f"VLLM_EXL3_TRELLIS_MIN_M must be {MIN_CAPTURABLE_TRELLIS_M}"
-            )
-        # Batch-INVARIANT capacity. Including x.shape[0] here made the runtime
-        # cache key depend on the live batch, so any m above the planned capacity
-        # produced a cache MISS -- silently planning a fresh ~1 GiB arena mid-serve
-        # and making the capacity guard in _apply_rank_sliced unreachable. The
-        # planned capacity is a property of the layer, not of one forward pass.
-        max_batched_tokens = int(layer.exl3_max_num_batched_tokens)
-        prefill_plan_enabled = max_batched_tokens > max_trellis_m
-        topk = int(topk_ids.shape[1])
-        device_index = x.device.index
-        key = (
-            # Owning model scope first: the cached runtime holds mutable scratch,
-            # so a target layer and a same-shape rank-sliced MTP draft layer must
-            # not share an entry (see _runtime_scope_id).
-            _runtime_owner_token(self.quant_config, layer),
-            device_index,
-            x.dtype,
-            int(layer.exl3_hidden_size),
-            int(layer.exl3_intermediate_size_per_partition),
-            int(layer.local_num_experts),
-            topk,
-            max_batched_tokens,
-            min_trellis_m,
-            max_trellis_m,
-            block_m,
-            prefill_block_m,
-            layer.exl3_trellis_tile_config,
-        )
-        runtime = _RANK_SLICED_RUNTIMES.get(key)
-        if runtime is not None:
-            return runtime
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "Rank-sliced EXL3 runtime must be planned during the eager "
-                "profile pass before CUDA graph capture"
-            )
-
-        trellis_bits = self.quant_config.bits
-        if trellis_bits is None:
-            raise RuntimeError("Rank-sliced EXL3 runtime has no configured bitrate")
-        api = _load_sparkinfer_trellis()
-
-        def _plan_with_scratch(plan_max_tokens: int, plan_block_m: int):
-            caps = api.Caps(
-                max_tokens=plan_max_tokens,
-                num_topk=topk,
-                num_experts=int(layer.local_num_experts),
-                hidden_size=int(layer.exl3_hidden_size),
-                intermediate_size=int(layer.exl3_intermediate_size_per_partition),
-                route_num_experts=int(layer.local_num_experts),
-                block_size_m=plan_block_m,
-                trellis_bits=int(trellis_bits),
-                tile_config=layer.exl3_trellis_tile_config,
-                input_dtype=x.dtype,
-                device=x.device,
-            )
-            plan = api.plan(caps)
-            scratch_spec = plan.scratch_specs()[0]
-            scratch = torch.empty(
-                scratch_spec.shape,
-                dtype=scratch_spec.dtype,
-                device=scratch_spec.device,
-            )
-            return plan, scratch
-
-        trellis_plan, trellis_scratch = _plan_with_scratch(max_trellis_m, block_m)
-        # Prefill batches (m > max_trellis_m) run through a second planned
-        # Trellis capacity instead of the eager ExLlamaV3 parity path. The
-        # large block keeps expert tiles streamed once per block of routed
-        # rows rather than once per 8-row block.
-        prefill_plan = None
-        prefill_scratch = None
-        if prefill_plan_enabled:
-            prefill_plan, prefill_scratch = _plan_with_scratch(
-                max_batched_tokens, prefill_block_m
-            )
-
-        runtime = {
-            "api": api,
-            "trellis_plan": trellis_plan,
-            "trellis_scratch": trellis_scratch,
-            "prefill_plan": prefill_plan,
-            "prefill_scratch": prefill_scratch,
-            "min_trellis_m": min_trellis_m,
-            "max_trellis_m": max_trellis_m,
-            "max_batched_tokens": max_batched_tokens,
-        }
-        _RANK_SLICED_RUNTIMES[key] = runtime
-        prefill_arena_mib = (
-            0.0
-            if prefill_scratch is None
-            else prefill_scratch.numel() * prefill_scratch.element_size() / (1 << 20)
-        )
-        logger.info_once(
-            "EXL3 rank-sliced runtime planned: Trellis m=%d..%d block_m=%d, "
-            "prefill %s capacity=%d topk=%d",
-            min_trellis_m,
-            max_trellis_m,
-            block_m,
-            (
-                f"trellis block_m={prefill_block_m} arena={prefill_arena_mib:.1f}MiB"
-                if prefill_plan is not None
-                else "not needed"
-            ),
-            max_batched_tokens,
-            topk,
-        )
-        return runtime
-
-    def _apply_rank_sliced(
-        self,
-        layer: RoutedExperts,
-        x: torch.Tensor,
-        topk_weights: torch.Tensor,
-        topk_ids: torch.Tensor,
-    ) -> torch.Tensor:
-        runtime = self._rank_sliced_runtime(layer, x, topk_ids)
-        m = int(x.shape[0])
-        if runtime["min_trellis_m"] <= m <= runtime["max_trellis_m"]:
-            binding = runtime["api"].bind(
-                runtime["trellis_plan"],
-                scratch=runtime["trellis_scratch"],
-                a=x,
-                weights=layer.exl3_trellis_weights,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-            )
-            output = runtime["api"].run(binding=binding)
-            return output.to(x.dtype)
-
-        if runtime["prefill_plan"] is not None and m > runtime["max_trellis_m"]:
-            if m > runtime["max_batched_tokens"]:
-                raise ValueError(
-                    "EXL3 batch exceeds its planned capacity: "
-                    f"m={m}, capacity={runtime['max_batched_tokens']}"
-                )
-            binding = runtime["api"].bind(
-                runtime["prefill_plan"],
-                scratch=runtime["prefill_scratch"],
-                a=x,
-                weights=layer.exl3_trellis_weights,
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-            )
-            output = runtime["api"].run(binding=binding)
-            return output.to(x.dtype)
-
-        raise ValueError(
-            "rank-sliced EXL3 batch is outside the planned Sparkinfer Trellis "
-            f"capacity: m={m}, capacity={runtime['max_batched_tokens']}"
-        )
 
     def apply(
         self,
@@ -1714,9 +1609,16 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         del shared_experts, shared_experts_input
-        if layer.activation != MoEActivation.SILU:
+        # Bailing-style MoE clamps the SwiGLU in later layers:
+        #   act = min(silu(gate), L) * clamp(up, -L, L)
+        # with a per-layer L carried on the layer as swiglu_limit.
+        swiglu_limit = 0.0
+        if layer.activation == MoEActivation.SWIGLUSTEP:
+            swiglu_limit = float(getattr(layer, "swiglu_limit", 0.0) or 0.0)
+        elif layer.activation != MoEActivation.SILU:
             raise NotImplementedError(
-                f"EXL3 correctness MoE supports SiLU only, got {layer.activation}"
+                "EXL3 MoE supports SiLU and SWIGLUSTEP, got "
+                f"{layer.activation}"
             )
         if layer.expert_map is not None:
             raise NotImplementedError("EXL3 MoE expert maps/EPLB are not supported")
@@ -1730,10 +1632,6 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         x_2d = x.reshape(-1, x.shape[-1]).contiguous()
         ids = topk_ids.reshape(x_2d.shape[0], -1).contiguous()
         weights = topk_weights.reshape_as(ids).to(torch.float32).contiguous()
-        if self.quant_config.rank_sliced_metadata is not None:
-            output = self._apply_rank_sliced(layer, x_2d, weights, ids)
-            return output.reshape(*original_shape, output.shape[-1])
-
         x_2d = x_2d.to(torch.float16)
         ids = ids.to(torch.long)
         weights = weights.to(torch.float16)
@@ -1742,16 +1640,193 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             dtype=torch.float32,
             device=x.device,
         )
-        for expert_id in range(layer.local_num_experts):
-            positions = (ids == expert_id).nonzero(as_tuple=False)
-            if positions.shape[0] == 0:
+        # Slot form: one row per routing slot, one matrix per slot, fixed shape
+        # for a fixed token count and top-k. Decode uses it for the speedup;
+        # graph capture additionally requires it, because the grouped form
+        # below reads segment bounds back to the host.
+        if torch.cuda.is_current_stream_capturing() or ids.shape[0] == 1:
+            # One mgemm per token row: K slots, fixed shape for a fixed top-k.
+            # Folding all rows into one mgemm would size its diagonal buffers
+            # as (rows*K)**2, and the grouped form below reads segment bounds
+            # back to the host, which a capture stream cannot do.
+            results = []
+            for row in range(int(ids.shape[0])):
+                slot_ids = ids[row]
+                slots = int(slot_ids.numel())
+                # The kernel reads a dense (1, S, K) buffer, so the repeated
+                # input must be materialised (expand would keep a zero stride).
+                rows = x_2d[row : row + 1].expand(slots, -1).contiguous().unsqueeze(0)
+                gate = self._bundle_by_ids(layer, "w13", "w1", slot_ids, rows)
+                up = self._bundle_by_ids(layer, "w13", "w3", slot_ids, rows)
+                if swiglu_limit > 0:
+                    hidden = torch.clamp(
+                        torch.nn.functional.silu(gate), max=swiglu_limit
+                    ) * torch.clamp(up, -swiglu_limit, swiglu_limit)
+                else:
+                    hidden = torch.nn.functional.silu(gate) * up
+                down = self._bundle_by_ids(
+                    layer, "w2", "w2", slot_ids, hidden.unsqueeze(0)
+                )
+                valid = (slot_ids >= 0).unsqueeze(-1).to(down.dtype)
+                results.append(
+                    (down * valid * weights[row].unsqueeze(-1))
+                    .to(torch.float32)
+                    .sum(0)
+                )
+            output = (
+                results[0].unsqueeze(0) if len(results) == 1 else torch.stack(results)
+            )
+            output = output.reshape(*original_shape, output.shape[-1])
+            return output if output.dtype == original_dtype else output.to(original_dtype)
+
+        # Group routed tokens by expert once per layer. The previous form tested
+        # every expert against every slot, which is 512 device syncs per layer
+        # even when only eight experts are active; sorting turns that into one
+        # argsort plus one pass over the experts that actually own tokens.
+        # Experts are still visited in ascending id order and accumulated with
+        # one index_add_ each, so the summation order (and the result) is the
+        # same as the scan it replaces.
+        num_slots = ids.shape[1]
+        num_experts = int(layer.local_num_experts)
+        flat_ids = ids.reshape(-1)
+        # Padding and dropped routes arrive as -1. Park them in a sentinel
+        # bucket past the last expert: they sort to the end, contribute a zero
+        # weight, and never form a segment of their own. Everything up to the
+        # host read of the segment bounds is a device tensor, so the layout is
+        # one stable sort plus one bincount instead of a unique scan.
+        bucket_ids = torch.where(flat_ids >= 0, flat_ids, num_experts)
+        order = torch.argsort(bucket_ids, stable=True)
+        token_ids_all = order // num_slots
+        route_ids_all = order % num_slots
+        route_weights_all = weights[token_ids_all, route_ids_all]
+        # Fixed length num_experts + 1 whether or not the sentinel is used, so
+        # the shape does not depend on the routing decision.
+        counts = torch.bincount(
+            bucket_ids[order], minlength=num_experts + 1
+        )[:num_experts]
+        # Only experts that own rows form a segment, and the segment bounds are
+        # cumulative row counts over that same subset, so ids and bounds stay
+        # aligned one-to-one.
+        active_mask = counts > 0
+        active_counts = counts[active_mask]
+        bounds = active_counts.cumsum(0).tolist()
+        active_ids = torch.nonzero(active_mask, as_tuple=False).flatten().tolist()
+        num_valid = int(active_counts.sum())
+        offset = 0
+        # Decode: one slot per expert. Bundle all active experts into three
+        # mgemm launches (gate, up, down) instead of three launches *per
+        # expert, paying E x E tiny rows for it.
+        counts_list = active_counts.tolist()
+        if (
+            ids.shape[0] <= 64
+            and 1 <= num_valid <= 64
+            and all(c == 1 for c in counts_list)
+            and os.environ.get("HERETIC_EXL3_MOE_BUNDLE", "1") != "0"
+        ):
+            token_ids = order[:num_valid] // num_slots
+            route_ids = order[:num_valid] % num_slots
+            rows = x_2d.index_select(0, token_ids).unsqueeze(0)
+            gate = self._bundle_experts(layer, "w13", "w1", active_ids, rows)
+            up = self._bundle_experts(layer, "w13", "w3", active_ids, rows)
+            if swiglu_limit > 0:
+                hidden = torch.clamp(
+                    torch.nn.functional.silu(gate), max=swiglu_limit
+                ) * torch.clamp(up, -swiglu_limit, swiglu_limit)
+            else:
+                hidden = torch.nn.functional.silu(gate) * up
+            expert_output = self._bundle_experts(
+                layer, "w2", "w2", active_ids, hidden.unsqueeze(0)
+            )
+            route_weight = route_weights_all[:num_valid].unsqueeze(-1)
+            output.index_add_(
+                0,
+                token_ids,
+                (expert_output * route_weight).to(torch.float32),
+            )
+            output = output.reshape(*original_shape, output.shape[-1])
+            return output if output.dtype == original_dtype else output.to(original_dtype)
+
+        # Grouped prefill tier: every expert owning more than one routed row goes
+        # through the batched reconstruct path, which dequantises a group of
+        # experts once and runs one batched GEMM per projection. One-row experts
+        # stay on the per-expert path below, where a group gains nothing.
+        recon = getattr(layer, "_exl3_batch_recon", None)
+        if recon is not None and num_valid > 1:
+            from exllamav3.modules.moe_batch_recon import plan_groups
+
+            count_of = dict(zip(active_ids, counts_list))
+            heavy = [
+                e
+                for e, c in zip(active_ids, counts_list)
+                if _RECON_MIN_ROWS <= c <= recon.max_rows
+            ]
+            if heavy:
+                groups = plan_groups(heavy, lambda e: count_of[e], recon.cap)
+                starts_all = [0]
+                for c in counts.tolist():
+                    starts_all.append(starts_all[-1] + c)
+                token_ids_all = order[:num_valid] // num_slots
+                y_ext = torch.cat(
+                    [
+                        x_2d,
+                        torch.zeros(
+                            (1, x_2d.shape[1]), dtype=x_2d.dtype, device=x_2d.device
+                        ),
+                    ]
+                )
+                tok_ext = torch.cat(
+                    [
+                        token_ids_all,
+                        torch.full(
+                            (1,), x_2d.shape[0], dtype=torch.long, device=x_2d.device
+                        ),
+                    ]
+                )
+                w_ext = torch.cat(
+                    [
+                        route_weights_all[:num_valid],
+                        torch.zeros((1,), dtype=torch.float16, device=x_2d.device),
+                    ]
+                )
+                grouped = torch.zeros(
+                    (x_2d.shape[0] + 1, layer.hidden_size),
+                    dtype=torch.float32,
+                    device=x_2d.device,
+                )
+                for grp in groups:
+                    recon.run_group(
+                        y_ext,
+                        grouped,
+                        tok_ext,
+                        w_ext,
+                        grp,
+                        [starts_all[e] for e in grp],
+                        [count_of[e] for e in grp],
+                    )
+                output += grouped[: x_2d.shape[0]]
+                handled = set().union(*groups)
+            else:
+                handled = set()
+        else:
+            handled = set()
+
+        for expert_id, end in zip(active_ids, bounds):
+            if expert_id in handled:
+                offset = end
                 continue
-            token_ids = positions[:, 0]
-            route_ids = positions[:, 1]
+            selection = order[offset:end]
+            offset = end
+            token_ids = selection // num_slots
+            route_ids = selection % num_slots
             expert_input = x_2d.index_select(0, token_ids)
             gate = self._apply_expert(layer, "w13", expert_input, expert_id, "w1")
             up = self._apply_expert(layer, "w13", expert_input, expert_id, "w3")
-            hidden = torch.nn.functional.silu(gate) * up
+            if swiglu_limit > 0:
+                hidden = torch.clamp(
+                    torch.nn.functional.silu(gate), max=swiglu_limit
+                ) * torch.clamp(up, -swiglu_limit, swiglu_limit)
+            else:
+                hidden = torch.nn.functional.silu(gate) * up
             expert_output = self._apply_expert(layer, "w2", hidden, expert_id, "w2")
             route_weight = weights[token_ids, route_ids].unsqueeze(-1)
             output.index_add_(
@@ -1771,6 +1846,188 @@ class Exl3MoEMethod(FusedMoEMethodBase):
     ) -> torch.Tensor:
         del layer, x, router_logits, input_ids
         raise NotImplementedError("EXL3 MoE uses vLLM's external router")
+
+    def _bundle_experts(
+        self,
+        layer: RoutedExperts,
+        group: str,
+        shard_id: str,
+        experts: list[int],
+        x_rows: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply one projection of several experts in a single mgemm launch.
+
+        x_rows is (1, E, K): row i is the input of expert experts[i]. The
+        kernel runs every matrix over every row, so the diagonal holds the
+        per-expert results; the off-diagonal rows are discarded. At decode the
+        row count equals the expert count, so the waste is E x E tiny rows
+        against E x E x K x N of work either way.
+        """
+        ext = _load_exl3_ext()
+        if not hasattr(ext, "exl3_mgemm"):
+            raise RuntimeError("exllamav3_ext does not export exl3_mgemm")
+
+        trellis = []
+        suh = []
+        svh = []
+        mcg_flags = set()
+        mul1_flags = set()
+        for expert_id in experts:
+            key = (int(expert_id), shard_id)
+            trellis.append(getattr(layer, f"{group}_trellis").exl3_tensors[key])
+            suh.append(getattr(layer, f"{group}_suh").exl3_tensors[key])
+            svh.append(getattr(layer, f"{group}_svh").exl3_tensors[key])
+            mcg_flags.add(key in getattr(layer, f"{group}_mcg").exl3_tensors)
+            mul1_flags.add(key in getattr(layer, f"{group}_mul1").exl3_tensors)
+        if len(mcg_flags) != 1 or len(mul1_flags) != 1:
+            raise RuntimeError("EXL3 expert bundle mixes codebooks")
+        n = int(svh[0].numel())
+        for t in trellis:
+            if t.shape[1] * 16 != n:
+                raise RuntimeError("EXL3 expert bundle mixes output widths")
+
+        e = len(experts)
+        out = torch.empty((e, e, n), dtype=torch.float16, device=x_rows.device)
+        x_had = torch.empty(
+            (e, e, x_rows.shape[-1]), dtype=torch.float16, device=x_rows.device
+        )
+
+        def ptrs(tensors):
+            return torch.tensor(
+                [t.data_ptr() for t in tensors],
+                dtype=torch.int64,
+                device=x_rows.device,
+            )
+
+        ext.exl3_mgemm(
+            x_rows,
+            ptrs(trellis),
+            out,
+            ptrs(suh),
+            x_had,
+            ptrs(svh),
+            None,
+            None,
+            int(self.quant_config.bits),
+            -1,
+            mcg_flags.pop(),
+            mul1_flags.pop(),
+            -1,
+            -1,
+            0,
+            1,
+            None,
+            None,
+        )
+        idx = torch.arange(e, device=x_rows.device)
+        return out[idx, idx]
+
+    @staticmethod
+    def _expert_ptr_table(
+        layer: RoutedExperts, group: str, shard_id: str
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Device pointer tables for every expert of one projection.
+
+        Built once per layer. Indexing them with the routed expert ids is a
+        device gather, so decode has no host-side per-expert work and stays
+        capturable.
+        """
+        key = f"_ptr_{group}_{shard_id}"
+        cached = getattr(layer, key, None)
+        if cached is not None:
+            return cached
+        trellis = getattr(layer, f"{group}_trellis").exl3_tensors
+        suh = getattr(layer, f"{group}_suh").exl3_tensors
+        svh = getattr(layer, f"{group}_svh").exl3_tensors
+        device = getattr(layer, f"{group}_trellis").device
+        count = int(layer.local_num_experts)
+        cached = (
+            torch.tensor(
+                [trellis[(e, shard_id)].data_ptr() for e in range(count)],
+                dtype=torch.int64,
+                device=device,
+            ),
+            torch.tensor(
+                [suh[(e, shard_id)].data_ptr() for e in range(count)],
+                dtype=torch.int64,
+                device=device,
+            ),
+            torch.tensor(
+                [svh[(e, shard_id)].data_ptr() for e in range(count)],
+                dtype=torch.int64,
+                device=device,
+            ),
+        )
+        setattr(layer, key, cached)
+        return cached
+
+    def _bundle_by_ids(
+        self,
+        layer: RoutedExperts,
+        group: str,
+        shard_id: str,
+        slot_ids: torch.Tensor,
+        rows: torch.Tensor,
+    ) -> torch.Tensor:
+        """One mgemm over the experts named by slot_ids; diagonal only.
+
+        rows is (1, S, K) with the same input on every row and matrix i is the
+        expert of slot i, so out[i, i] is slot i's projection. Every index is a
+        device gather: no Python per-expert work and fixed shapes for a fixed
+        top-k.
+        """
+        t_table, suh_table, svh_table = self._expert_ptr_table(
+            layer, group, shard_id
+        )
+        if slot_ids.numel() == 0:
+            raise ValueError("EXL3 decode bundle has no slots")
+        # Dummy/profile batches route padding rows to -1. Clamping keeps the
+        # gather in range without a host sync; the caller masks those rows.
+        slot_ids = slot_ids.clamp_min(0)
+        mcg_flags = {
+            (e, shard_id) in getattr(layer, f"{group}_mcg").exl3_tensors
+            for e in range(int(layer.local_num_experts))
+        }
+        mul1_flags = {
+            (e, shard_id) in getattr(layer, f"{group}_mul1").exl3_tensors
+            for e in range(int(layer.local_num_experts))
+        }
+        if len(mcg_flags) != 1 or len(mul1_flags) != 1:
+            raise RuntimeError("EXL3 expert bundle mixes codebooks")
+
+        slots = int(slot_ids.numel())
+        n = int(getattr(layer, f"{group}_svh").exl3_tensors[(0, shard_id)].numel())
+        ext = _load_exl3_ext()
+        out = torch.empty(
+            (slots, slots, n), dtype=torch.float16, device=rows.device
+        )
+        x_had = torch.empty(
+            (slots, slots, rows.shape[-1]),
+            dtype=torch.float16,
+            device=rows.device,
+        )
+        ext.exl3_mgemm(
+            rows,
+            t_table.index_select(0, slot_ids),
+            out,
+            suh_table.index_select(0, slot_ids),
+            x_had,
+            svh_table.index_select(0, slot_ids),
+            None,
+            None,
+            int(self.quant_config.bits),
+            -1,
+            mcg_flags.pop(),
+            mul1_flags.pop(),
+            -1,
+            -1,
+            0,
+            1,
+            None,
+            None,
+        )
+        idx = torch.arange(slots, device=rows.device)
+        return out[idx, idx]
 
     @staticmethod
     def _apply_expert(

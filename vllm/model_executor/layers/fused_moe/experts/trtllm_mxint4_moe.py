@@ -19,8 +19,7 @@ from vllm.platforms import current_platform
 
 
 class TrtLlmMxint4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
-    """
-    FlashInfer TRT-LLM MxInt4 MoE kernel. Monolithic interface
+    """FlashInfer TRT-LLM MxInt4 MoE kernel. Monolithic interface
     (fused router + experts).
 
     Wraps flashinfer_trtllm_mxint4_moe().
@@ -93,7 +92,6 @@ class TrtLlmMxint4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
             RoutingMethodType.RenormalizeNaive,
             RoutingMethodType.DeepSeekV3,
             RoutingMethodType.Llama4,
-            RoutingMethodType.Simulated,
         ]
 
     @staticmethod
@@ -103,11 +101,7 @@ class TrtLlmMxint4ExpertsMonolithic(mk.FusedMoEExpertsMonolithic):
     ) -> bool:
         if router_logits_dtype == torch.float32:
             # DeepSeekV3 routing handles float32 logits internally.
-            # Simulated routing generates synthetic decisions.
-            return routing_method in (
-                RoutingMethodType.DeepSeekV3,
-                RoutingMethodType.Simulated,
-            )
+            return routing_method == RoutingMethodType.DeepSeekV3
         return True
 
     @staticmethod
