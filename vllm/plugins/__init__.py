@@ -29,8 +29,38 @@ STAT_LOGGER_PLUGINS_GROUP = "vllm.stat_logger_plugins"
 # (see `vllm/plugins/endpoint_plugins/interface.py`).
 ENDPOINT_PLUGINS_GROUP = "vllm.endpoint_plugins"
 
+# General plugins that only make sense for one model family. The loader reads
+# the model type of the run and skips a plugin that belongs to another family,
+# so a model-specific plugin never patches a process serving something else.
+# Plugins not listed here load for every model, as they always have.
+GENERAL_PLUGIN_MODEL_FAMILIES: dict[str, tuple[str, ...]] = {
+    "ernie": ("ernie5_5_moe",),
+}
+
+
 # make sure one process only loads plugins once
 plugins_loaded = False
+
+
+def model_type_from_path(path: str | None) -> str | None:
+    """Best-effort `model_type` of a local checkpoint directory.
+
+    Deliberately cheap: reads `config.json` only, no transformers import and no
+    network. A remote id or an unreadable config returns None, which keeps the
+    previous load-everything behaviour.
+    """
+    import json
+    import os
+
+    if not path or not os.path.isdir(path):
+        return None
+    try:
+        with open(os.path.join(path, "config.json"), encoding="utf-8") as handle:
+            config = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    model_type = config.get("model_type")
+    return model_type if isinstance(model_type, str) else None
 
 
 def load_plugins_by_group(group: str) -> dict[str, Callable[[], Any]]:
@@ -74,20 +104,78 @@ def load_plugins_by_group(group: str) -> dict[str, Callable[[], Any]]:
     return plugins
 
 
-def load_general_plugins():
-    """WARNING: plugins can be loaded for multiple times in different
-    processes. They should be designed in a way that they can be loaded
-    multiple times without causing issues.
+_general_plugin_funcs: dict[str, Callable[[], Any]] | None = None
+_loaded_general_plugins: set[str] = set()
+
+
+def _load_general_plugins(model_type: str | None, *, finalize: bool) -> None:
+    """Run the general plugins that apply, deferring family-scoped ones.
+
+    Processes ask for plugins before the model is known (building the CLI
+    parser, importing the model registry). A family-scoped plugin is therefore
+    deferred until a caller can name the model, instead of being applied to
+    every process in the image. `finalize` marks the last chance: whatever is
+    still deferred then runs, so an unknown model keeps the old behaviour.
     """
-    global plugins_loaded
+    global _general_plugin_funcs, plugins_loaded
     if plugins_loaded:
         return
-    plugins_loaded = True
+    if _general_plugin_funcs is None:
+        _general_plugin_funcs = load_plugins_by_group(DEFAULT_PLUGINS_GROUP)
 
-    plugins = load_plugins_by_group(group=DEFAULT_PLUGINS_GROUP)
-    # general plugins, we only need to execute the loaded functions
-    for func in plugins.values():
+    deferred: list[str] = []
+    for name, func in _general_plugin_funcs.items():
+        if name in _loaded_general_plugins:
+            continue
+        families = GENERAL_PLUGIN_MODEL_FAMILIES.get(name)
+        if families is not None:
+            if model_type is None:
+                if not finalize:
+                    deferred.append(name)
+                    continue
+                logger.info(
+                    "Loading general plugin %r without a model type; it "
+                    "serves %s",
+                    name,
+                    families,
+                )
+            elif not model_type.startswith(families):
+                logger.info(
+                    "Skipping general plugin %r: it serves %s, this process "
+                    "serves %r",
+                    name,
+                    families,
+                    model_type,
+                )
+                _loaded_general_plugins.add(name)
+                continue
         func()
+        _loaded_general_plugins.add(name)
+
+    if finalize:
+        plugins_loaded = True
+    elif deferred:
+        logger.debug("Deferred general plugins: %s", deferred)
+
+
+def load_general_plugins(model_type: str | None = None) -> None:
+    """Load the general plugins that apply to the model being served.
+
+    WARNING: plugins can be loaded for multiple times in different
+    processes. They should be designed in a way that they can be loaded
+    multiple times without causing issues.
+
+    Call this early with the best model type available (None while the model
+    is still unknown); family-scoped plugins stay deferred. Call
+    `finalize_general_plugins` once the served model is known so the deferred
+    ones are decided.
+    """
+    _load_general_plugins(model_type, finalize=False)
+
+
+def finalize_general_plugins(model_type: str | None = None) -> None:
+    """Last chance to load plugins; loads leftovers when the type is unknown."""
+    _load_general_plugins(model_type, finalize=True)
 
 
 def load_endpoint_plugins(

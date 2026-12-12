@@ -326,9 +326,9 @@ class WorkerWrapperBase:
 
         vllm_config.enable_trace_function_call_for_thread()
 
-        from vllm.plugins import load_general_plugins
+        from vllm.plugins import finalize_general_plugins
 
-        load_general_plugins()
+        finalize_general_plugins(vllm_config.model_config.hf_config.model_type)
 
         # Let the platform replace core Triton kernels before any worker or
         # model code can launch them.

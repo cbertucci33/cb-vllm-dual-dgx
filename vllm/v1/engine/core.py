@@ -146,10 +146,11 @@ class EngineCore:
         # Whether the workers' extensible KV cache holds nothing to keep.
         self._kv_cache_reclaimable = False
 
-        # plugins need to be loaded at the engine/scheduler level too
-        from vllm.plugins import load_general_plugins
+        # plugins need to be loaded at the engine/scheduler level too; the
+        # model family keeps other families' plugins out of this process
+        from vllm.plugins import finalize_general_plugins
 
-        load_general_plugins()
+        finalize_general_plugins(vllm_config.model_config.hf_config.model_type)
 
         self.vllm_config = vllm_config
         if not vllm_config.parallel_config.data_parallel_rank_local:

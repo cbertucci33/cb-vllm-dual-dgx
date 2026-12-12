@@ -924,10 +924,11 @@ class EngineArgs:
             self.quantization, self.quantization_config
         )
 
-        # Setup plugins
-        from vllm.plugins import load_general_plugins
+        # Setup plugins. The served model's family scopes model-specific
+        # plugins; an unknown/remote id keeps the load-everything behaviour.
+        from vllm.plugins import finalize_general_plugins, model_type_from_path
 
-        load_general_plugins()
+        finalize_general_plugins(model_type_from_path(self.model))
         # when use hf offline,replace model and tokenizer id to local model path
         if huggingface_hub.constants.HF_HUB_OFFLINE:
             # Skip cloud storage URIs (s3://, gs://, az://) — they are not
