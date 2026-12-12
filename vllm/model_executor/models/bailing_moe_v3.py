@@ -96,6 +96,7 @@ from vllm.third_party.flash_linear_attention.ops.kda import (
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.kv_cache_interface import MambaSpec
 
 from .interfaces import HasInnerState, IsHybrid, SupportsPP
 from .utils import (
@@ -148,7 +149,9 @@ def _is_kda_layer(
 def _get_kda_state_shape_for_config(
     vllm_config: VllmConfig,
 ) -> tuple[tuple[int, int], tuple[int, int, int]]:
-    config = vllm_config.model_config.hf_config
+    # A vision-language checkpoint keeps these fields on the text config; the
+    # outer config only carries the multimodal wrapper.
+    config = vllm_config.model_config.hf_text_config
     num_spec = (
         vllm_config.speculative_config.num_speculative_tokens
         if vllm_config.speculative_config
@@ -1318,6 +1321,21 @@ class BailingMoeV3MoE(nn.Module):
         return hidden_states.view(num_tokens, hidden_size)
 
 
+
+def _engram_global_scale(engram: dict) -> float:
+    """NVFP4 needs the checkpoint per-tensor scale; never assume it is 1."""
+    value = engram.get("global_scale")
+    if value is None:
+        raise ValueError(
+            "engram block must declare global_scale: the NVFP4 PLE table is "
+            "meaningless without the checkpoint weight_scale_2"
+        )
+    scale = float(value)
+    if not scale > 0.0:
+        raise ValueError(f"engram global_scale must be positive, got {scale}")
+    return scale
+
+
 class BailingMoeV3DecoderLayer(nn.Module):
     def __init__(
         self,
@@ -1328,6 +1346,8 @@ class BailingMoeV3DecoderLayer(nn.Module):
         model_config: ModelConfig | None = None,
         cache_config: CacheConfig | None = None,
         num_speculative_tokens: int = 0,
+        max_num_reqs: int = 1,
+        max_num_tokens: int = 4096,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -1375,12 +1395,57 @@ class BailingMoeV3DecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps
         )
 
+        # PLE graft: only present when the checkpoint config declares it, so a
+        # config without the block builds exactly the same module as before.
+        self.ple = None
+        from vllm.models.bailing_moe_v3_ple import engram_from_model_config
+
+        engram = engram_from_model_config(model_config) or getattr(
+            config, "engram", None
+        )
+        if engram is not None and layer_id == 1:
+            from vllm.models.bailing_moe_v3_ple import (
+                PLELayer,
+                engram_conv_params,
+                resolve_engram_paths,
+            )
+
+            table_dir, shell_dir = resolve_engram_paths(engram)
+            conv_kernel, conv_dilation = engram_conv_params(engram)
+            self.ple = PLELayer(
+                table_dir=table_dir,
+                shell_dir=shell_dir,
+                hidden_size=int(config.hidden_size),
+                conv_kernel_size=conv_kernel,
+                conv_dilation=conv_dilation,
+                max_num_reqs=int(max_num_reqs),
+                max_num_tokens=int(max_num_tokens),
+                eos_token_id=int(
+                    engram.get("eos_token_id", getattr(config, "eos_token_id", 0))
+                ),
+                alpha=float(engram.get("alpha", 1.0)),
+                rms_eps=float(config.rms_norm_eps),
+                prefetch_dtype=config.dtype,
+                global_scale=_engram_global_scale(engram),
+                model_config=model_config,
+                cache_config=cache_config,
+                prefix=prefix,
+                num_spec_tokens=int(num_speculative_tokens),
+            )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.ple is not None:
+            # The gate is a nonlinear function of its query, so it has to see the
+            # residual stream, not this layer delta. Conv state routing comes
+            # from this layer's own attention metadata, not from the caller.
+            query = hidden_states if residual is None else hidden_states + residual
+            hidden_states = hidden_states + self.ple(query)
+
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -1420,6 +1485,9 @@ class BailingMoeV3Model(nn.Module):
         )
 
         self.config = config
+        from vllm.models.bailing_moe_v3_ple import engram_from_model_config
+
+        self._engram = engram_from_model_config(model_config)
         self.vocab_size = config.vocab_size
         self.embed_dim = config.hidden_size
         self.num_layers = config.num_hidden_layers
@@ -1443,11 +1511,21 @@ class BailingMoeV3Model(nn.Module):
                 model_config=model_config,
                 cache_config=cache_config,
                 num_speculative_tokens=num_speculative_tokens,
+                max_num_reqs=vllm_config.scheduler_config.max_num_seqs,
+                max_num_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             self.num_layers, layer_fn, prefix=f"{prefix}.layers"
         )
+
+        if self._engram is not None and not any(
+            getattr(layer, "ple", None) is not None for layer in self.layers
+        ):
+            raise RuntimeError(
+                "engram block is declared in the config but no PLE layer "
+                "was built; refusing to serve an ungrafted model"
+            )
 
         if get_pp_group().is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1467,6 +1545,7 @@ class BailingMoeV3Model(nn.Module):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        ple_ngram_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         if get_pp_group().is_first_rank:
             hidden_states = (
@@ -1492,6 +1571,17 @@ class BailingMoeV3Model(nn.Module):
         else:
             hidden_states = self.norm(hidden_states)
         return hidden_states
+
+    def get_model_state_cls(self):
+        if self._engram is not None:
+            from vllm.models.bailing_moe_v3_ple import BailingPLEModelState
+
+            return BailingPLEModelState
+        from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
+            MambaHybridModelState,
+        )
+
+        return MambaHybridModelState
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return fused_moe_make_expert_params_mapping(
@@ -1545,8 +1635,18 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        ple_ngram_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
-        return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        return self.model(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            ple_ngram_ids=ple_ngram_ids,
+        )
+
+    def get_model_state_cls(self):
+        return self.model.get_model_state_cls()
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.logits_processor(self.lm_head, hidden_states)
@@ -1583,6 +1683,66 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple:
         return MambaStateCopyFuncCalculator.kda_state_copy_func()
+
+    @classmethod
+    def get_mamba_state_copy_funcs(
+        cls,
+        mamba_types: set[MambaAttentionBackendEnum],
+    ) -> dict:
+        """Copy funcs for every mamba state type this model can build.
+
+        The PLE short conv is one state, so it takes the single-state copy
+        spec; KDA keeps its conv+temporal pair. A grafted checkpoint has both
+        types live and the runner validates the mapping before allocating.
+        """
+        copy_funcs = {
+            MambaAttentionBackendEnum.GDN_ATTN: (
+                MambaStateCopyFuncCalculator.kda_state_copy_func()
+            ),
+            MambaAttentionBackendEnum.SHORT_CONV: (
+                MambaStateCopyFuncCalculator.short_conv_state_copy_func()
+            ),
+        }
+        missing = set(mamba_types) - copy_funcs.keys()
+        assert not missing, f"missing state copy funcs for {missing}"
+        return {mamba_type: copy_funcs[mamba_type] for mamba_type in mamba_types}
+
+    @classmethod
+    def get_mamba_specs_from_config(
+        cls, vllm_config: VllmConfig
+    ) -> tuple[MambaSpec, ...]:
+        """Every mamba state layout the model can allocate.
+
+        The platform sizes the KV cache page from the largest of these, and the
+        PLE conv page (hidden x 9 floats) is wider than the KDA page. Returning
+        only the KDA shape would under-size the page the PLE layer binds to.
+        """
+        from vllm.models.bailing_moe_v3_ple import (
+            engram_from_model_config,
+            engram_state_dtype,
+            engram_state_shape,
+        )
+
+        specs = [
+            MambaSpec(
+                shapes=cls.get_mamba_state_shape_from_config(vllm_config),
+                dtypes=cls.get_mamba_state_dtype_from_config(vllm_config),
+                block_size=-1,
+                mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+            )
+        ]
+        engram = engram_from_model_config(vllm_config.model_config)
+        if engram is not None:
+            specs.append(
+                MambaSpec(
+                    shapes=engram_state_shape(vllm_config, engram),
+                    dtypes=engram_state_dtype(vllm_config),
+                    block_size=-1,
+                    mamba_type=MambaAttentionBackendEnum.SHORT_CONV,
+                    tp_replicated=True,
+                )
+            )
+        return tuple(specs)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()

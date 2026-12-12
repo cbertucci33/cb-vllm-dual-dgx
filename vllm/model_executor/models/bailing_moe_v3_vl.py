@@ -542,6 +542,10 @@ class BailingMoeV3VLForConditionalGeneration(
         "qkv": ["qkv"],
     }
 
+    # The PLE layer indexes the token table by raw token id, and the runner
+    # drops input_ids when inputs_embeds are supplied unless this is set.
+    requires_raw_input_tokens = True
+
     hf_to_vllm_mapper = BailingMoeV3ForCausalLM.hf_to_vllm_mapper | WeightsMapper(
         orig_to_new_prefix={
             # Match module names as well as parameter names for quantization.
@@ -583,6 +587,31 @@ class BailingMoeV3VLForConditionalGeneration(
     @classmethod
     def get_mamba_state_copy_func(cls) -> tuple:
         return BailingMoeV3ForCausalLM.get_mamba_state_copy_func()
+
+    @classmethod
+    def get_mamba_state_copy_funcs(cls, mamba_types):
+        return BailingMoeV3ForCausalLM.get_mamba_state_copy_funcs(mamba_types)
+
+    @classmethod
+    def get_mamba_specs_from_config(cls, vllm_config):
+        return BailingMoeV3ForCausalLM.get_mamba_specs_from_config(vllm_config)
+
+    def get_model_state_cls(self):
+        """The runner only inspects the outer module.
+
+        The text model owns the PLE state (it needs the n-gram inputs), so
+        delegate instead of falling back to the stock hybrid state, which
+        would leave the PLE layer without its inputs.
+        """
+        inner = getattr(self, "language_model", None)
+        inner = getattr(inner, "model", inner)
+        if inner is not None and hasattr(inner, "get_model_state_cls"):
+            return inner.get_model_state_cls()
+        from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
+            MambaHybridModelState,
+        )
+
+        return MambaHybridModelState
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         super().__init__()
@@ -746,15 +775,19 @@ class BailingMoeV3VLForConditionalGeneration(
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        ple_ngram_ids: torch.Tensor | None = None,
         **kwargs: object,
     ) -> torch.Tensor | IntermediateTensors:
         if intermediate_tensors is not None:
             inputs_embeds = None
+        # Forward the PLE inputs explicitly: **kwargs are not propagated, and
+        # dropping them leaves the grafted layer without its n-gram context.
         return self.language_model(
             input_ids=input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
+            ple_ngram_ids=ple_ngram_ids,
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
