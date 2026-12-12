@@ -16,9 +16,36 @@ Depending on the use case, there are two possible strategies:
 
 Both approaches are under active development.
 
+### DeepSeek-V4.1-Flash on ROCm
+
+ROCm supports eager prefill context parallelism for the text-only
+DeepSeek-V4.1-Flash model:
+
+```bash
+VLLM_ROCM_USE_AITER=1 vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+  --language-model-only \
+  --tensor-parallel-size 2 \
+  --prefill-context-parallel-size 2 \
+  --no-enable-prefix-caching \
+  --enforce-eager
+```
+
+This configuration requires PP=DP=DCP=1 and does not support microbatching,
+speculative decoding, KV transfer, prefix caching, MegaMoE, or the ROCm
+monokernel. TP and PCP multiply, so TP=2 with PCP=2 requires four GPUs.
+
 ## Decode Context Parallel
 
 Due to the auto-regressive nature of decoding, every decoding step needs to compute a small amount of query tokens w.r.t. a large number of key/value tokens stored in the paged KV cache. The core of decode context parallel is how to shard the KV cache across GPUs.
+
+`engine_client.vllm_config.cache_config.effective_attention_block_size` reports the
+initialized full-attention block size in tokens, including DCP: a physical block of
+16 tokens with DCP=4 represents 64 tokens. The same value is available through
+gRPC `Control.GetServerInfo.effective_attention_block_size`. Physical block-size
+fields retain their existing meaning. The new value is unavailable (`None` in
+Python, absent in gRPC) if there is no common full-attention size, the scheduler
+does not expose it, or an older engine omits it. gRPC also omits the value when
+engine replicas disagree. Partial cache events carry their own actual size.
 
 For a model with `H` kv-heads, a request with `T` tokens in the context needs to store `H * T` key/value tensors in the KV cache.
 
@@ -41,6 +68,38 @@ For Qwen3-235B-A22B, we have 4 kv-heads. When we deploy it with `-tp 8`, the KV 
 In short, for decode context parallel, try to increase `-tp` size until you get satisfactory performance, and then add `-dcp` to reduce the KV cache duplication.
 
 Decode context parallel is supported in vLLM, for both MLA and GQA models. Some attention backends also support the combination of decode context parallel and MTP (multi-token prediction) to further accelerate the decoding phase.
+
+### Gather MLA queries before latent expansion
+
+For MLA backends that use the absorbed MQA path for prefill, DCP normally gathers
+queries after expanding their NoPE dimension to `kv_lora_rank`. When that dimension
+is larger than `qk_nope_head_dim`, gathering first can reduce communication:
+
+```bash
+vllm serve MODEL -tp 8 -dcp 8 \
+    --attention-config '{"mla_dcp_query_gather_min_tokens": 2048}'
+```
+
+The default is `0` (disabled). A positive value enables the optimization for MQA
+batches with at least that many query tokens, including mixed prefill/decode
+batches. Dense MHA prefill and queries already replicated by the model retain
+their existing paths. It requires DCP greater than one, FP16/BF16 query projection,
+`qk_nope_head_dim < kv_lora_rank`, and a path without quantized query input or
+head padding. PCP, AMX, and AITER FP4/FP8 projection paths retain their existing
+behavior.
+
+Eligible batches prepare queries during normal forward execution, keeping the
+regular gather outside query/indexer overlap.
+
+The per-rank query payload changes from
+`tokens * local_heads * (kv_lora_rank + qk_rope_head_dim)` to
+`tokens * local_heads * (qk_nope_head_dim + qk_rope_head_dim)` elements. Each rank
+stores all DCP ranks' query up-projection weights and projects all gathered heads.
+The additional replicated weight tensor per layer contains
+`dcp_size * local_heads * qk_nope_head_dim * kv_lora_rank` elements, unless those
+weights are already replicated. The local weights are retained for smaller
+batches. This trades memory and projection work for less communication; benchmark
+the threshold on the intended hardware and workload.
 
 ## Technical Discussions
 

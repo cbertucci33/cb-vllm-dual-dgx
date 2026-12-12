@@ -16,12 +16,12 @@ from vllm.triton_utils import tl, triton
 
 
 def token_stride(x: torch.Tensor) -> int:
-    """Token stride (elements) of a ``[B, T, H, D]`` or ``[B, T, H]`` tensor.
+    """Token stride (elements) of a `[B, T, H, D]` or `[B, T, H]` tensor.
 
     The recurrent kernel walks tokens with this stride and addresses heads
-    densely inside a token, so each token's ``[H, D]`` (or ``[H]``) block must
-    be contiguous, tokens must not overlap, and with ``B > 1`` sequence ``n``
-    must start at token ``n * T`` (dense batch). Column slices of a wider
+    densely inside a token, so each token's `[H, D]` (or `[H]`) block must
+    be contiguous, tokens must not overlap, and with `B > 1` sequence `n`
+    must start at token `n * T` (dense batch). Column slices of a wider
     per-token projection buffer satisfy this and are consumed in place.
     """
     st = x.stride()
@@ -87,7 +87,6 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     SAFE_GATE: tl.constexpr,  # bounded gate variant (only branch implemented)
     LOWER_BOUND: tl.constexpr,
 ):
-    """Gated delta-rule recurrence; an invalid state index zeroes the output."""
     i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
@@ -139,17 +138,12 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
                 i_t = tl.load(num_accepted_tokens + i_n).to(tl.int64) - 1
             else:
                 i_t = 0
-            idx_in_row = (i_t >= 0) & (i_t < stride_indices_seq)
-            state_idx = tl.load(
-                ssm_state_indices + i_n * stride_indices_seq + i_t,
-                mask=idx_in_row,
-                other=0,
-            ).to(tl.int64)
+            # Load state index and check for invalid entries
+            state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq + i_t).to(
+                tl.int64
+            )
+            # Skip if state index is invalid (NULL_BLOCK_ID=0)
             if state_idx <= 0:
-                zero = tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty)
-                for _ in range(0, T):
-                    tl.store(p_o, zero, mask=mask_v)
-                    p_o += HV * V
                 return
             p_h0 = h0 + state_idx * stride_init_state_token
         else:
@@ -598,8 +592,7 @@ def fused_recurrent_gated_delta_rule(
     num_accepted_tokens: torch.Tensor | None = None,
     use_qk_l2norm_in_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    r"""
-    Args:
+    r"""Args:
         q (torch.Tensor):
             queries of shape `[B, T, H, K]`.
         k (torch.Tensor):
@@ -661,6 +654,7 @@ def fused_recurrent_gated_delta_rule(
             initial_state=h0,
             cu_seqlens=cu_seqlens
         )
+
     """
     if cu_seqlens is not None and q.shape[0] != 1:
         raise ValueError(

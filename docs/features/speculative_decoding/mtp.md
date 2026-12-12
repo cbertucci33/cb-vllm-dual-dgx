@@ -67,6 +67,62 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
     --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
 ```
 
+## Reduced draft vocabulary
+
+MTP heads usually share the target model's lm_head, so every draft token pays
+for a projection onto the full vocabulary. For large vocabularies on
+bandwidth-bound GPUs this can be a large share of the drafting cost. The
+`draft_token_map` key restricts the drafter's head to a list of frequent token
+ids (the [FR-Spec](https://arxiv.org/abs/2502.14856) idea):
+
+```bash
+vllm serve <mtp-model> \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3,
+                           "draft_token_map": "draft_vocab.pt"}'
+```
+
+- Requires Model Runner V2 (the default on CUDA).
+- Only drafting changes. The target still verifies with its full lm_head, so a
+  token outside the list costs a rejected draft, never a different output
+  distribution. With probabilistic drafting
+  (`draft_sample_method: "probabilistic"`), the proposal is a distribution over
+  the full vocabulary with zero mass outside the list, so rejection sampling
+  stays exact.
+- The file is SGLang's `--speculative-token-map` format (a `.pt` list of ids)
+  or a JSON list. EOS ids are always added.
+- Drafters whose model code builds a `DraftVocab` support it (Qwen3.5 and
+  Qwen4Exp MTP), at tensor parallel size 1; others raise an error. A quantized
+  lm_head keeps its checkpoint format: listed rows are cut from the checkpoint
+  tensors and run on the same quantized kernel.
+- Acceptance drops when the list misses tokens your traffic uses, so build it
+  from representative text, ideally the model's own outputs, and include all
+  special tokens. [`build_draft_token_map.py`](../../../examples/features/speculative_decoding/build_draft_token_map.py)
+  ranks token ids by frequency over a corpus.
+  Measure the real acceptance length (see
+  [acceptance metrics](acceptance_metrics.md)) with and without the list.
+
+A static list loses acceptance on traffic it was not built from (for example
+other languages). `draft_token_map_dynamic_rows` adds that many tokens per
+draft step on top of the list: the rows outside the list are scored with a
+rank-256 projection of the lm_head, built from its weights at load time, and
+the best ones get exact logits.
+
+```bash
+vllm serve <mtp-model> \
+    --speculative-config '{"method": "mtp", "num_speculative_tokens": 3,
+                           "draft_token_map": "draft_vocab_32k.pt",
+                           "draft_token_map_dynamic_rows": 16384}'
+```
+
+It costs more per draft token than the list alone, and that cost grows with
+batch size, so measure decode speed at your concurrency.
+
+With `draft_lm_head_quantization` (see the notes below) only the listed and
+dynamic rows are quantized (weight-only), not a full copy of the head; the
+dynamic rows' scorer is then stored in FP8. This option is rejected when the
+lm_head is already quantized in the checkpoint. Dynamic rows on a quantized
+lm_head require the ModelOpt NVFP4 format.
+
 ## Notes
 
 - MTP only works for model families that support MTP in vLLM.
@@ -74,3 +130,19 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
   is a good default to start with.
 - If your model does not support MTP, use another method such as EAGLE or draft
   model speculation.
+- When the MTP head shares the target's unquantized lm_head (most MTP models),
+  `"draft_lm_head_quantization": "fp8"` or `"nvfp4"` in `--speculative-config`
+  gives the drafter a quantized copy of that head (Model Runner V2). The target
+  still verifies with its own head, so outputs are unchanged; only the
+  acceptance length can move. It helps most on bandwidth-bound GPUs with a
+  large vocabulary. The copy costs about one byte (FP8) or 0.56 bytes (NVFP4)
+  per lm_head weight, e.g. 0.6 or 0.35 GiB for a 248k x 2560 head; it is
+  counted in the model weights, so with `--kv-cache-memory-bytes` leave room
+  for it.
+- `"draft_confidence_threshold": 0.6` with `"draft_confidence_fallback_depth": 3`
+  (Model Runner V2, SM121 GPUs such as DGX Spark) makes `num_speculative_tokens`
+  a maximum depth while one request is decoding: drafting stops once its next
+  draft is not that confident, and only the drafted prefix is verified. With
+  more requests it drafts the fallback depth instead. It waits on the GPU after
+  every draft step, which costs more than it saves on faster GPUs, so it is
+  rejected elsewhere; SM120 (RTX PRO 6000, RTX 5090) is untested.
