@@ -6,10 +6,12 @@ A vLLM build for two-node DGX-class systems, based on vLLM 0.34.
 
 Models:
 
-- Ling 3.2 Air (single noode)
-- Hy4 Flash
-- Qwen 3.8 Flash Next (single node)
+Single Node
+- Ling 3.2 Air
+- Qwen 3.8 Flash Next
 - LFM 3 Omni
+Dual Node
+- Hy4 Flash
 
 Quantization formats:
 
