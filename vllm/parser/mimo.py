@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MiMo's compact XML parameters contain verbatim string values."""
 
+import functools
 import json
 from dataclasses import replace
 
@@ -9,17 +10,15 @@ from vllm.parser.qwen3 import (
     _PARAM_RE,
     _PARTIAL_PARAM_RE,
     CHATML_TURN_BOUNDARIES,
-    FUNC_END,
     Qwen3Parser,
+    _param_value_extender,
     qwen3_config,
 )
 
 
 def _mimo_arg_converter(raw_args: str, partial: bool) -> str:
-    closed = raw_args.endswith(FUNC_END)
-    raw_args = raw_args.removesuffix(FUNC_END)
     params = {m.group(1): m.group(2) for m in _PARAM_RE.finditer(raw_args)}
-    if partial or closed:
+    if partial:
         match = _PARTIAL_PARAM_RE.search(_PARAM_RE.sub("", raw_args))
         if match and match.group(1):
             params[match.group(1)] = match.group(2)
@@ -40,7 +39,9 @@ class MiMoParser(Qwen3Parser):
                     turn_boundary_tokens=CHATML_TURN_BOUNDARIES,
                 ),
                 arg_converter=_mimo_arg_converter,
-                validate_tool_names=True,
+                arg_value_extender=functools.partial(
+                    _param_value_extender, trim_newlines=False
+                ),
             ),
         )
         super().__init__(tokenizer, tools, **kwargs)

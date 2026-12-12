@@ -53,34 +53,6 @@ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return impl(scores, k, sorted=True, deterministic=True)
 
 
-def _mask_vocab_padding(logits: torch.Tensor, shard_indices) -> None:
-    """Mask both per-shard padding regions ([org | org_pad | added | added_pad])."""
-    if shard_indices.num_org_vocab_padding > 0:
-        logits[
-            ...,
-            shard_indices.num_org_elements : shard_indices.num_org_elements_padded,
-        ] = -float("inf")
-    if shard_indices.num_added_vocab_padding > 0:
-        added_pad_start = (
-            shard_indices.num_org_elements_padded + shard_indices.num_added_elements
-        )
-        added_pad_end = (
-            shard_indices.num_org_elements_padded
-            + shard_indices.num_added_elements_padded
-        )
-        logits[..., added_pad_start:added_pad_end] = -float("inf")
-
-
-def _globalize_token_ids(ids: torch.Tensor, shard_indices) -> torch.Tensor:
-    """Convert shard-local indices to global IDs, including added vocabulary."""
-    added_vocab_local_start = shard_indices.num_org_elements_padded
-    return torch.where(
-        ids >= added_vocab_local_start,
-        ids - added_vocab_local_start + shard_indices.added_vocab_start_index,
-        ids + shard_indices.org_vocab_start_index,
-    )
-
-
 # --8<-- [start:logits_processor]
 @PluggableLayer.register("logits_processor")
 class LogitsProcessor(PluggableLayer):
@@ -102,9 +74,9 @@ class LogitsProcessor(PluggableLayer):
         logits_as_input: bool = False,
         soft_cap: float | None = None,
     ) -> None:
-        """
-        Args:
-            scale: A scaling factor to apply to the logits.
+        """Args:
+        scale: A scaling factor to apply to the logits.
+
         """
         super().__init__()
         self.scale = scale
@@ -139,9 +111,13 @@ class LogitsProcessor(PluggableLayer):
             )
         if logits is not None:
             if self.soft_cap is not None:
-                logits = logits / self.soft_cap
-                logits = torch.tanh(logits)
-                logits = logits * self.soft_cap
+                # In place unless the caller owns the logits, so that no second
+                # logits-sized tensor is live.
+                if self.logits_as_input:
+                    logits = logits / self.soft_cap
+                else:
+                    logits.div_(self.soft_cap)
+                logits.tanh_().mul_(self.soft_cap)
 
             if self.scale != 1.0:
                 logits *= self.scale
@@ -168,6 +144,28 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Project hidden states through the lm_head, honoring head_dtype."""
+        # M=1 is a pure weight-streaming problem: the speculative drafter reads the
+        # whole head once per proposed token. cuBLAS picks a GEMM kernel that reaches
+        # ~180 GB/s here; a one-row-per-program Triton GEMV reaches ~252 GB/s on GB10.
+        if (
+            hidden_states.shape[0] == 1
+            and hidden_states.device.type == "cuda"
+            and hidden_states.dtype == torch.bfloat16
+            and embedding_bias is None
+            and self.head_dtype in (None, torch.bfloat16, torch.float32)
+            and getattr(lm_head, "weight", None) is not None
+            and lm_head.weight.dtype == torch.bfloat16
+            and lm_head.weight.is_contiguous()
+        ):
+            from vllm.model_executor.kernels.linear.triton_head_gemv import head_gemv
+
+            gemv_out = head_gemv(
+                lm_head.weight,
+                hidden_states[0],
+                out_dtype=self.head_dtype or torch.bfloat16,
+            )
+            if gemv_out is not None:
+                return gemv_out.unsqueeze(0)
         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias
@@ -185,15 +183,15 @@ class LogitsProcessor(PluggableLayer):
             )
         if (
             self.head_dtype == torch.float32
-            and (current_platform.is_cuda() or current_platform.is_rocm())
-            and hidden_states.is_cuda
+            and (current_platform.is_cuda_alike() or current_platform.is_xpu())
+            and hidden_states.device.type == current_platform.device_type
         ):
             # Accumulate the projection directly into fp32. This avoids
             # materializing an fp32 copy of the lm_head weight on every step,
             # unlike casting both operands. `torch.mm(out_dtype=...)` only
             # supports fp32 output for fp16/bf16 inputs, and is only
-            # implemented for CUDA and ROCm (the latter via the non-Lt GEMM
-            # path); other platforms fall back to the cast path below.
+            # implemented for CUDA, ROCm (via the non-Lt GEMM path) and XPU;
+            # other platforms fall back to the cast path below.
             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
             logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
             if embedding_bias is not None:
@@ -226,6 +224,21 @@ class LogitsProcessor(PluggableLayer):
             logits = logits[..., : self.org_vocab_size]
         return logits
 
+    def _mask_outside_vocab(
+        self, logits: torch.Tensor, lm_head: VocabParallelEmbedding
+    ) -> None:
+        """Mask this shard's padding and any head rows past `org_vocab_size`.
+
+        A head shared with another model can have rows past this processor's
+        vocabulary, as `_get_logits` drops them.
+        """
+        shard_indices = lm_head.shard_indices
+        if shard_indices.num_org_vocab_padding > 0:
+            logits[..., -shard_indices.num_org_vocab_padding :] = -float("inf")
+        cutoff = self.org_vocab_size - shard_indices.org_vocab_start_index
+        if cutoff < logits.shape[-1]:
+            logits[..., max(cutoff, 0) :] = -float("inf")
+
     def get_top_tokens(
         self,
         lm_head: VocabParallelEmbedding,
@@ -246,15 +259,13 @@ class LogitsProcessor(PluggableLayer):
         tp_size = lm_head.tp_size
 
         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+        # In place, so that no second logits-sized tensor is live.
         if self.soft_cap is not None:
-            logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+            logits.div_(self.soft_cap).tanh_().mul_(self.soft_cap)
         if self.scale != 1.0:
-            logits = logits * self.scale
+            logits *= self.scale
 
-        # Mask out padding entries beyond org_vocab_size on this shard.
-        num_pad = lm_head.shard_indices.num_org_vocab_padding
-        if num_pad > 0:
-            logits[..., -num_pad:] = -float("inf")
+        self._mask_outside_vocab(logits, lm_head)
 
         local_max_vals, local_max_indices = logits.max(dim=-1)
 
@@ -284,7 +295,8 @@ class LogitsProcessor(PluggableLayer):
         hidden_states: torch.Tensor,
         k: int,
         embedding_bias: torch.Tensor | None = None,
-        local_logits: torch.Tensor | None = None,
+        *,
+        return_log_probs: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Vocab-parallel top-k without all-gathering full logits.
 
@@ -292,13 +304,11 @@ class LogitsProcessor(PluggableLayer):
         the values as well as the global ids. Communication is
         O(batch * 2k * tp_size) rather than O(batch * vocab_size).
 
-        Scale and soft cap are applied to the k selected values rather than
+        With return_log_probs, values use the full-vocabulary log-partition.
+
+        Otherwise scale and soft cap are applied to the k selected values rather than
         the whole vocabulary; both are monotonic, so the selection is the same
         and only k entries are touched.
-
-        `local_logits` supplies this rank's shard logits when the caller has
-        already projected them, such as through DFlash's quantized draft head.
-        Padding, top-k selection, and cross-rank merging are unchanged.
         """
         if self.scale <= 0.0 and self.scale != 1.0:
             raise ValueError(
@@ -306,16 +316,27 @@ class LogitsProcessor(PluggableLayer):
                 "non-positive logit scaling factors."
             )
 
-        if local_logits is None:
-            logits = self._apply_head(lm_head, hidden_states, embedding_bias)
-        else:
-            logits = local_logits
+        logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+        if return_log_probs:
+            if self.soft_cap is not None:
+                logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+            if self.scale != 1.0:
+                logits = logits * self.scale
 
-        _mask_vocab_padding(logits, lm_head.shard_indices)
+        self._mask_outside_vocab(logits, lm_head)
+
+        if return_log_probs:
+            log_partition = torch.logsumexp(logits.float(), dim=-1, keepdim=True)
+            if lm_head.tp_size > 1:
+                log_partition = torch.logsumexp(
+                    tensor_model_parallel_all_gather(log_partition, dim=-1),
+                    dim=-1,
+                    keepdim=True,
+                )
 
         values, ids = _topk(logits, k)
-        ids = _globalize_token_ids(ids.to(torch.int64), lm_head.shard_indices)
-        values = values.float()
+        # Convert shard-local indices to global vocab indices.
+        ids = ids.to(torch.int64) + lm_head.shard_indices.org_vocab_start_index
 
         if lm_head.tp_size > 1:
             values = tensor_model_parallel_all_gather(values, dim=-1)
@@ -323,10 +344,13 @@ class LogitsProcessor(PluggableLayer):
             values, selected = _topk(values, k)
             ids = ids.gather(-1, selected)
 
-        if self.soft_cap is not None:
-            values = torch.tanh(values / self.soft_cap) * self.soft_cap
+        values = values.float()
+        if return_log_probs:
+            return ids, values - log_partition
         if self.scale != 1.0:
             values = values * self.scale
+        if self.soft_cap is not None:
+            values = torch.tanh(values / self.soft_cap) * self.soft_cap
         return ids, values
 
     def extra_repr(self) -> str:

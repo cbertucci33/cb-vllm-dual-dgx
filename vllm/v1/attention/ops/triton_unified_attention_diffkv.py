@@ -2,14 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Triton unified attention with different K/V head dimensions (DiffKV).
 
-This is a slimmed fork of ``triton_unified_attention.py`` for models like
+This is a slimmed fork of `triton_unified_attention.py` for models like
 MiMo-V2.5 where the V tensor's head dimension differs from K's.  The KV cache
-is the same packed layout used by ``FlashAttentionDiffKVBackend``:
+is the same packed layout used by `FlashAttentionDiffKVBackend`:
 
     kv_cache: [num_blocks, block_size, num_kv_heads, head_size_qk + head_size_v]
 
-We slice ``key_cache = kv_cache[..., :head_size_qk]`` and
-``value_cache = kv_cache[..., head_size_qk:]`` on the host, so the kernel
+We slice `key_cache = kv_cache[..., :head_size_qk]` and
+`value_cache = kv_cache[..., head_size_qk:]` on the host, so the kernel
 takes two cache pointers but with two distinct head sizes.
 
 Both 2D and 3D launches are supported:
@@ -18,9 +18,8 @@ Both 2D and 3D launches are supported:
     decode batches.
   - 3D: one program per (q-block, kv-head, segm); each program covers a
     KV slice and writes per-segment partials (max/expsum/output).  A
-    follow-up ``kernel_reduce_segments_diffkv`` combines them.  Selected
-    for small decode and multi-token batches whose 2D grid would under-fill
-    the GPU.
+    follow-up `kernel_reduce_segments_diffkv` combines them.  Selected
+    for decode-only batches whose 2D grid would under-fill the GPU.
 """
 
 from typing import Any
@@ -29,7 +28,6 @@ import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.ops.triton_attention_helpers import (
     apply_alibi_to_score,
@@ -54,28 +52,6 @@ _SPEC_3D_MAX_Q = 16
 _SPEC_3D_BLOCK_M = 128
 _SPEC_3D_NUM_WARPS = 8
 _SPEC_3D_TILE = 16
-
-
-def can_use_split_kv(
-    max_seqlen_q: int,
-    num_seqs: int,
-    seq_threshold_3D: int | None,
-    num_par_softmax_segments: int | None,
-    softmax_segm_output: torch.Tensor | None,
-    softmax_segm_max: torch.Tensor | None,
-    softmax_segm_expsum: torch.Tensor | None,
-) -> bool:
-    """One definition of 3D split-KV eligibility for launcher and builders."""
-    return not (
-        seq_threshold_3D is None
-        or num_par_softmax_segments is None
-        or softmax_segm_output is None
-        or softmax_segm_max is None
-        or softmax_segm_expsum is None
-        or max_seqlen_q > 1
-        or num_seqs > seq_threshold_3D
-        or is_batch_invariant
-    )
 
 
 @triton.jit
@@ -113,8 +89,6 @@ def kernel_unified_attention_diffkv(
     HEAD_SIZE_QK_PADDED: tl.constexpr,
     HEAD_SIZE_V: tl.constexpr,
     HEAD_SIZE_V_PADDED: tl.constexpr,
-    QK_SPLIT_A: tl.constexpr,  # > 0: Q.K^T as an A-wide plus a B-wide dot, no padding
-    QK_SPLIT_B: tl.constexpr,
     USE_ALIBI_SLOPES: tl.constexpr,
     USE_ALIBI_SQRT: tl.constexpr,
     USE_SOFTCAP: tl.constexpr,
@@ -185,34 +159,12 @@ def kernel_unified_attention_diffkv(
     query_mask_0 = tl.where(query_pos < cur_batch_query_len, 1, 0).to(tl.int1)
     query_mask_1 = tl.where(query_offset_1 < num_query_heads, 1, 0).to(tl.int1)
 
-    if QK_SPLIT_A > 0:
-        # Qa : (BLOCK_M, QK_SPLIT_A), Qb : (BLOCK_M, QK_SPLIT_B)
-        offs_qa = tl.arange(0, QK_SPLIT_A)
-        offs_qb = QK_SPLIT_A + tl.arange(0, QK_SPLIT_B)
-        q_base = (
-            query_offset_0[:, None] * query_stride_0
-            + query_offset_1[:, None] * query_stride_1
-        )
-        Qa = tl.load(
-            query_ptr + q_base + offs_qa[None, :],
-            mask=query_mask_0[:, None] & query_mask_1[:, None],
-            other=0.0,
-        )
-        Qb = tl.load(
-            query_ptr + q_base + offs_qb[None, :],
-            mask=(offs_qb < HEAD_SIZE_QK)[None, :]
-            & query_mask_0[:, None]
-            & query_mask_1[:, None],
-            other=0.0,
-        )
-        Q = Qa
-    else:
-        # Q : (BLOCK_M, HEAD_SIZE_QK_PADDED)
-        Q = tl.load(
-            query_ptr + query_offset,
-            mask=dim_mask_qk[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
-            other=0.0,
-        )
+    # Q : (BLOCK_M, HEAD_SIZE_QK_PADDED)
+    Q = tl.load(
+        query_ptr + query_offset,
+        mask=dim_mask_qk[None, :] & query_mask_0[:, None] & query_mask_1[:, None],
+        other=0.0,
+    )
 
     if USE_Q_SCALE:
         scale *= tl.load(q_descale_ptr)
@@ -266,48 +218,26 @@ def kernel_unified_attention_diffkv(
             + offs_d_v[None, :] * stride_v_cache_3
             + (seq_offset % BLOCK_SIZE)[:, None] * stride_v_cache_1
         )
-        if QK_SPLIT_A > 0:
-            k_base = (
-                physical_block_idx[None, :] * stride_k_cache_0
-                + kv_head_idx * stride_k_cache_2
-                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
-            )
-            # Ka : (QK_SPLIT_A, TILE_SIZE), Kb : (QK_SPLIT_B, TILE_SIZE)
-            Ka = tl.load(
-                key_cache_ptr + k_base + offs_qa[:, None] * stride_k_cache_3,
-                mask=tile_mask[None, :],
-                other=0.0,
-            ).to(Q.dtype)
-            Kb = tl.load(
-                key_cache_ptr + k_base + offs_qb[:, None] * stride_k_cache_3,
-                mask=(offs_qb < HEAD_SIZE_QK)[:, None] & tile_mask[None, :],
-                other=0.0,
-            ).to(Q.dtype)
-        else:
-            k_offset = (
-                physical_block_idx[None, :] * stride_k_cache_0
-                + kv_head_idx * stride_k_cache_2
-                + offs_d_qk[:, None] * stride_k_cache_3
-                + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
-            )
-            # K : (HEAD_SIZE_QK_PADDED, TILE_SIZE)
-            K_load = tl.load(
-                key_cache_ptr + k_offset,
-                mask=dim_mask_qk[:, None] & tile_mask[None, :],
-                other=0.0,
-            )
-            K = K_load.to(Q.dtype)
+        k_offset = (
+            physical_block_idx[None, :] * stride_k_cache_0
+            + kv_head_idx * stride_k_cache_2
+            + offs_d_qk[:, None] * stride_k_cache_3
+            + (seq_offset % BLOCK_SIZE)[None, :] * stride_k_cache_1
+        )
+        # K : (HEAD_SIZE_QK_PADDED, TILE_SIZE)
+        K_load = tl.load(
+            key_cache_ptr + k_offset,
+            mask=dim_mask_qk[:, None] & tile_mask[None, :],
+            other=0.0,
+        )
+        K = K_load.to(Q.dtype)
         # V : (TILE_SIZE, HEAD_SIZE_V_PADDED)
         V_load = tl.load(
             value_cache_ptr + v_offset,
             mask=dim_mask_v[None, :] & tile_mask[:, None],
             other=0.0,
         )
-        # Q may be FP8 when static query quantization is enabled. Keep the
-        # score dot in FP8, but do not quantize softmax probabilities to FP8
-        # for P @ V: that introduces avoidable short-prefill output error.
-        # BF16-query routes retain their existing compute dtype.
-        V = V_load.to(tl.bfloat16) if USE_Q_SCALE else V_load.to(Q.dtype)
+        V = V_load.to(Q.dtype)
 
         query_abs_pos = context_len + query_pos[:, None]
         seq_mask = compute_kv_seq_mask(
@@ -323,12 +253,7 @@ def kernel_unified_attention_diffkv(
 
         # S : (BLOCK_M, TILE_SIZE)
         S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
-        if QK_SPLIT_A > 0:
-            qk = tl.dot(Qa, Ka)
-            qk = tl.dot(Qb, Kb, qk)
-            S += scale * qk
-        else:
-            S += scale * tl.dot(Q, K)
+        S += scale * tl.dot(Q, K)
 
         if USE_SOFTCAP:
             S = apply_softcap(S, softcap)
@@ -423,14 +348,11 @@ def kernel_reduce_segments_diffkv(
 ):
     """Combine per-segment partials into the final softmax output.
 
-    Mirrors ``reduce_segments`` from triton_unified_attention.py but
-    indexes V's head size (``HEAD_SIZE_V``) instead of the shared one.
+    Mirrors `reduce_segments` from triton_unified_attention.py but
+    indexes V's head size (`HEAD_SIZE_V`) instead of the shared one.
     """
     query_token_idx = tl.program_id(0)
     query_head_idx = tl.program_id(1)
-
-    if query_token_idx >= tl.load(query_start_len_ptr + num_seqs):
-        return
 
     seq_idx = find_seq_idx(
         query_start_len_ptr, query_token_idx, num_seqs, BLOCK_Q, False
@@ -500,7 +422,8 @@ def unified_attention_diffkv(
     alibi_slopes=None,
     sinks=None,
     use_alibi_sqrt=False,
-    # 3D / split-KV softmax buffers, indexed by query token.
+    # 3D / split-KV softmax buffers.  When all four are provided and the
+    # batch is decode-only with few sequences, the 3D path is taken.
     seq_threshold_3D: int | None = None,
     num_par_softmax_segments: int | None = None,
     softmax_segm_output: torch.Tensor | None = None,
@@ -528,21 +451,6 @@ def unified_attention_diffkv(
     BLOCK_M = (
         16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
     )
-    # With 16 query heads per KV head a 16-row block covers one query position,
-    # so every position reloads its KV prefix. Prefills share those loads
-    # between two positions; measured on SM12x only. Batch invariance forbids
-    # a tile shape that depends on the batch's longest query.
-    if (
-        max_seqlen_q >= 64
-        and num_queries_per_kv == 16
-        and head_size_qk == 192
-        and head_size_v == 128
-        and q.dtype == torch.bfloat16
-        and not is_batch_invariant
-        and current_platform.is_cuda()
-        and current_platform.is_device_capability_family(120)
-    ):
-        BLOCK_M = 32
     launch_kw: dict[str, int] = {}
 
     sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
@@ -590,25 +498,6 @@ def unified_attention_diffkv(
     tile_size = 32 if not use_3d else (16 if q.element_size() >= 2 else 32)
     if spec_tile is not None:
         tile_size = spec_tile
-    # Triton's SM12x dot instruction requires K >= 32. Both the ordinary
-    # split-KV decode path and the speculative 3D override use TILE_SIZE as K
-    # for P @ V, so clamp after every tile-size override.
-    if (
-        tile_size < 32
-        and current_platform.is_cuda()
-        and current_platform.is_device_capability_family(120)
-    ):
-        tile_size = 32
-
-    # A Q/K head size that is not a power of two (192 on MiMo-V2) would be padded to the
-    # next one (256) for the Q.K^T dot. In the 2D kernel, split it into its largest
-    # power-of-two part and the rest (192 = 128 + 64) so no padded lanes are loaded or
-    # multiplied. The split-KV decode kernel keeps one dot: there it measured neutral to
-    # slightly slower.
-    qk_split_a = qk_split_b = 0
-    if not use_3d and head_size_qk & (head_size_qk - 1):
-        qk_split_a = 1 << (head_size_qk.bit_length() - 1)
-        qk_split_b = triton.next_power_of_2(head_size_qk - qk_split_a)
 
     grid: tuple[Any, ...]
     if use_3d:
@@ -656,8 +545,6 @@ def unified_attention_diffkv(
         HEAD_SIZE_QK_PADDED=triton.next_power_of_2(head_size_qk),
         HEAD_SIZE_V=head_size_v,
         HEAD_SIZE_V_PADDED=triton.next_power_of_2(head_size_v),
-        QK_SPLIT_A=qk_split_a,
-        QK_SPLIT_B=qk_split_b,
         USE_ALIBI_SLOPES=use_alibi_slopes,
         USE_ALIBI_SQRT=use_alibi_sqrt,
         USE_SOFTCAP=(softcap > 0),

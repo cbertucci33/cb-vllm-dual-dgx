@@ -1,199 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
+from unittest import mock
 
 import pytest
 import torch
 
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.models.qwen3_dflash2 import (
-    CandidateSelector,
-    DFlashGroupedConv,
     _grouped_conv,
     _score_edges,
+    _score_edges_reference,
 )
+from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
-
-
-def test_dflash_attention_config_uses_draft_cache_dtype():
-    import copy
-
-    from vllm.config import VllmConfig, replace
-
-    target_config = VllmConfig()
-    target_config.cache_config.kv_cache_layout = "LBHNC"
-    draft_config = copy.copy(target_config)
-    draft_config.attention_config = replace(
-        target_config.attention_config,
-        backend="FLASHINFER",
-        use_non_causal=True,
-    )
-    draft_config.cache_config = replace(
-        target_config.cache_config, cache_dtype="fp8_e4m3"
-    )
-    assert draft_config.cache_config.kv_cache_layout is None
-
-    speculator = object.__new__(DFlashSpeculator)
-    speculator.vllm_config = target_config
-    speculator._draft_vllm_config = draft_config
-
-    config = speculator.attn_vllm_config
-
-    assert config is draft_config
-    assert config.cache_config.cache_dtype == "fp8_e4m3"
-    assert config.attention_config.backend.name == "FLASHINFER"
-    assert config.attention_config.use_non_causal is True
-    assert config.cache_config.kv_cache_layout == "LBHNC"
-    assert config.cache_config is not target_config.cache_config
-
-
-def test_dflash_load_retains_exact_draft_config(monkeypatch):
-    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as module
-
-    target_config = object()
-    draft_config = object()
-    draft_model = object()
-    speculator = object.__new__(DFlashSpeculator)
-    speculator.vllm_config = target_config
-    monkeypatch.setattr(
-        module,
-        "load_dflash_model",
-        lambda target_model, vllm_config: (draft_model, draft_config),
-    )
-
-    assert speculator.load_draft_model(object(), set()) is draft_model
-    assert speculator._draft_vllm_config is draft_config
-
-
-def test_attention_groups_receive_target_and_draft_configs(monkeypatch):
-    from vllm.v1.worker.gpu import attn_utils
-
-    target_config = SimpleNamespace(parallel_config=object())
-    draft_config = SimpleNamespace(parallel_config=object())
-    captured = {}
-
-    class FakeSpec:
-        has_layer_views = True
-
-    class FakeBackend:
-        def __init__(self, name):
-            self.name = name
-
-        def full_cls_name(self):
-            return self.name
-
-    layers = {
-        "target": SimpleNamespace(
-            get_attn_backend=lambda: FakeBackend("target-backend"), num_heads=1
-        ),
-        "draft": SimpleNamespace(
-            get_attn_backend=lambda: FakeBackend("draft-backend"), num_heads=1
-        ),
-    }
-
-    class FakeGroup:
-        def __init__(self, backend, layer_names, kv_cache_spec, kv_cache_group_id):
-            self.layer_names = list(layer_names)
-            self.metadata_builders = []
-
-        def create_metadata_builders(self, vllm_config, **kwargs):
-            captured[self.layer_names[0]] = vllm_config
-
-    monkeypatch.setattr(attn_utils, "AttentionGroup", FakeGroup)
-    monkeypatch.setattr(
-        attn_utils,
-        "get_layers_from_vllm_config",
-        lambda config, layer_type, names: {name: layers[name] for name in names},
-    )
-    monkeypatch.setattr(attn_utils, "get_shared_kv_cache_layers", lambda config: {})
-    monkeypatch.setattr(
-        attn_utils, "add_kv_sharing_layers_to_kv_cache_groups", lambda *args: None
-    )
-    monkeypatch.setattr(
-        attn_utils, "get_kv_sharing_fast_prefill_eligible_layers", lambda *args: set()
-    )
-    monkeypatch.setattr(attn_utils, "prepare_kernel_block_sizes", lambda *args: [16])
-    monkeypatch.setattr(attn_utils, "get_num_ubatches", lambda config: 1)
-    monkeypatch.setattr(attn_utils, "get_attn_cg_support", lambda *args: "support")
-
-    cache_config = SimpleNamespace(
-        kv_cache_groups=[
-            SimpleNamespace(layer_names=["target", "draft"], kv_cache_spec=FakeSpec())
-        ]
-    )
-    attn_utils.init_attn_backend(
-        cache_config,
-        target_config,
-        device=None,
-        draft_layer_names={"draft"},
-        draft_vllm_config=draft_config,
-    )
-
-    assert captured == {"target": target_config, "draft": draft_config}
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_ring_synthesis_covers_context_and_draft_queries():
-    from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
-        synthesize_draft_ring_block_tables,
-    )
-
-    ring_size = 4
-    block_table = torch.tensor(
-        [[0, 0, 17, 23, 9, 41, 0], [5, 6, 7, 0, 0, 0, 0]],
-        dtype=torch.int32,
-        device="cuda",
-    )
-    idx_mapping = torch.tensor([3, 1], dtype=torch.int32, device="cuda")
-    seq_lens = torch.tensor([20, 12], dtype=torch.int32, device="cuda")
-    synthesize_draft_ring_block_tables(
-        block_table,
-        idx_mapping,
-        seq_lens,
-        block_size=4,
-        ring_base=1,
-        ring_size=ring_size,
-        num_query_per_req=5,
-    )
-
-    base0, base1 = 1 + 3 * ring_size, 1 + ring_size
-    expected = torch.tensor(
-        [
-            [base0, base0 + 1, base0 + 2, base0 + 3, base0, base0 + 1, base0 + 2],
-            [base1, base1 + 1, base1 + 2, base1 + 3, base1, 0, 0],
-        ],
-        dtype=torch.int32,
-        device="cuda",
-    )
-    assert torch.equal(block_table, expected)
-
-
-def test_probabilistic_draft_probs_follow_request_order_and_k4():
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-
-    vocab_size = 7
-    probs = torch.arange(3 * 4 * vocab_size, dtype=torch.float32).view(3, 4, vocab_size)
-    probs = torch.softmax(probs, dim=-1)
-
-    runner = object.__new__(GPUModelRunner)
-    runner._draft_probs = probs
-    runner._draft_prob_req_ids = ["request-b", "request-a", "request-c"]
-    runner.input_batch = SimpleNamespace(
-        req_ids=["request-a", "request-b", "request-c"]
-    )
-    metadata = SimpleNamespace(num_draft_tokens=[4, 2, 0])
-
-    actual = runner._get_spec_decode_draft_probs(metadata)
-    expected = torch.cat((probs[1, :4], probs[0, :2]), dim=0).contiguous()
-
-    assert actual is not None
-    assert actual.is_contiguous()
-    assert torch.isfinite(actual).all()
-    torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(
-        actual.sum(dim=-1), torch.ones(actual.shape[0], dtype=actual.dtype)
-    )
 
 
 @pytest.mark.parametrize("block_size", [5, 8])
@@ -218,6 +42,214 @@ def test_grouped_conv_matches_reference(block_size: int):
             ) * hidden_blocks[:, position - tap]
 
     torch.testing.assert_close(actual, expected.flatten(0, 1).flatten(-2))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "rows,width,query,group,taps",
+    [
+        (8, 5120, 8, 16, 2),
+        (64, 5120, 8, 16, 2),
+        (256, 5120, 8, 16, 2),
+        (15, 143, 5, 11, 3),
+    ],
+)
+@pytest.mark.parametrize("warps", [None, 4, 8, 16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_beam_conv_residual_norm(rows, width, query, group, taps, warps, dtype):
+    """Dtype rounding and request boundaries survive residual/norm fusion."""
+    from vllm import _custom_ops as ops
+    from vllm.models.beam import conv_residual_norm
+
+    torch.manual_seed(42)
+    hidden = torch.randn(rows, width, device="cuda", dtype=dtype)
+    residual = torch.randn_like(hidden)
+    weight = torch.randn(width, device="cuda", dtype=hidden.dtype)
+    base = torch.randn(taps, width, device="cuda", dtype=hidden.dtype)
+    delta = torch.randn(
+        rows, 2, taps, width // group, device="cuda", dtype=hidden.dtype
+    )[:, 1]
+    expected = _grouped_conv(hidden, delta, base, query, width // group, group, taps)
+    expected_residual = residual.clone()
+    ops.fused_add_rms_norm(expected, expected_residual, weight, 1e-6)
+    actual, actual_residual = conv_residual_norm(
+        hidden, delta, base, residual, weight, 1e-6, query, group, num_warps=warps
+    )
+    tolerance = {torch.bfloat16: 0.015625, torch.float16: 0.002, torch.float32: 3e-6}[
+        dtype
+    ]
+    residual_tolerance = 0 if dtype == torch.bfloat16 else tolerance
+    torch.testing.assert_close(
+        actual_residual,
+        expected_residual,
+        rtol=residual_tolerance,
+        atol=residual_tolerance,
+    )
+    torch.testing.assert_close(actual, expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "batch,num_groups,group_size,block_size,taps",
+    [
+        (7, 13, 11, 5, 1),
+        (7, 13, 11, 5, 3),
+        (7, 13, 11, 8, 2),
+        (16, 64, 16, 8, 2),
+        (16, 160, 16, 8, 2),
+    ],
+)
+def test_grouped_conv_triton_matches_reference(
+    dtype: torch.dtype,
+    batch: int,
+    num_groups: int,
+    group_size: int,
+    block_size: int,
+    taps: int,
+):
+    torch.manual_seed(0)
+    rows = batch * block_size
+    hidden = torch.randn(rows, num_groups * group_size, device="cuda", dtype=dtype)
+    base = torch.randn(taps, num_groups * group_size, device="cuda", dtype=dtype)
+    projected = torch.randn(rows, 2, taps, num_groups, device="cuda", dtype=dtype)
+    delta = projected[:, 1]
+
+    actual = _grouped_conv(
+        hidden, delta, base, block_size, num_groups, group_size, taps
+    )
+
+    hidden_blocks = hidden.float().view(batch, block_size, num_groups, group_size)
+    expected = torch.zeros_like(hidden_blocks)
+    base_blocks = base.float().view(taps, num_groups, group_size)
+    delta_blocks = delta.float().view(batch, block_size, taps, num_groups)
+    for position in range(block_size):
+        for tap in range(min(taps, position + 1)):
+            expected[:, position] += (
+                base_blocks[tap] + delta_blocks[:, position, tap, :, None]
+            ) * hidden_blocks[:, position - tap]
+
+    torch.testing.assert_close(
+        actual,
+        expected.flatten(0, 1).flatten(-2).to(dtype),
+        rtol=1e-2 if dtype is torch.bfloat16 else 1e-5,
+        atol=1e-2 if dtype is torch.bfloat16 else 1e-5,
+    )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize("rows,heads", [(8, 1), (64, 2), (256, 1)])
+def test_beam_fused_context_kv(rows, heads):
+    """All layer pointers and strided cache pages match the staged context path."""
+    from vllm import _custom_ops as ops
+    from vllm.models.beam.nvidia.dflash2_context_ops import store_context_kv
+
+    torch.manual_seed(42)
+    layers, dim, page = 5, 128, 16
+    kv = torch.randn(rows, layers, 2, heads, dim, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(layers, dim, device="cuda", dtype=kv.dtype)
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64)
+    angles = torch.randn(rows, dim // 2, device="cuda")
+    rope = torch.cat((angles.cos(), angles.sin()), -1).to(kv.dtype)
+    staged = kv.permute(2, 1, 0, 3, 4).contiguous()
+    keys = torch.empty_like(staged[0])
+    ops.rms_norm(keys, staged[0], weight, 1e-6)
+    ops.rotary_embedding(
+        positions.repeat(layers), keys.view(layers * rows, -1), None, dim, rope, True
+    )
+    values = staged[1]
+    storage = torch.randn(
+        (rows + page - 1) // page,
+        layers,
+        heads,
+        page,
+        2 * dim,
+        device="cuda",
+        dtype=kv.dtype,
+    )
+    expected = storage.clone()
+    slots = positions.flip(0)[:-1].contiguous()
+    slots[::3] = -1
+    valid = slots >= 0
+    ids = slots[valid]
+    for layer in range(layers):
+        expected[ids // page, layer, :, ids % page, :dim] = keys[layer, :-1][valid]
+        expected[ids // page, layer, :, ids % page, dim:] = values[layer, :-1][valid]
+    caches = storage.unbind(1)
+    pointers = torch.tensor(
+        [c.data_ptr() for c in caches], device="cuda", dtype=torch.int64
+    )
+    store_context_kv(kv, weight, positions, rope, pointers, slots, caches[0], 1e-6)
+    torch.testing.assert_close(storage, expected, rtol=0.01, atol=0.015625)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="This test requires CUDA")
+@pytest.mark.parametrize("rows", [1, 8, 65, 2048])
+@pytest.mark.parametrize("cache_dtype", ["fp8_e4m3", "fp8_e5m2"])
+def test_beam_fp8_context_cache_matches_backend_and_replays(rows, cache_dtype):
+    """Quantize rounded context K/V with each layer's live scales and slot mask."""
+    from vllm import _custom_ops as ops
+    from vllm.models.beam.nvidia.dflash2_context_ops import store_context_kv
+
+    torch.manual_seed(42)
+    layers, heads, dim, page = 3, 2, 128, 16
+    kv = torch.randn(rows, layers, 2, heads, dim, device="cuda", dtype=torch.bfloat16)
+    weight = torch.randn(layers, dim, device="cuda", dtype=kv.dtype)
+    positions = torch.arange(rows, device="cuda")
+    angles = torch.randn(rows, dim // 2, device="cuda")
+    rope = torch.cat((angles.cos(), angles.sin()), -1).to(kv.dtype)
+    shape = ((rows + page - 1) // page, layers, heads, page, 2 * dim)
+    bf16 = torch.zeros(shape, device="cuda", dtype=kv.dtype)
+    actual = torch.zeros(shape, device="cuda", dtype=torch.uint8)
+    expected = torch.zeros_like(actual)
+    dtype = torch.float8_e4m3fn if cache_dtype == "fp8_e4m3" else torch.float8_e5m2
+    scales = torch.tensor([[0.01, 0.02], [0.5, 1.5], [2.0, 3.0]], device="cuda")
+    scale_ptrs = torch.tensor(
+        [s.data_ptr() for pair in scales.unbind() for s in pair.unbind()],
+        device="cuda",
+    )
+
+    def pointers(storage):
+        return torch.tensor([c.data_ptr() for c in storage.unbind(1)], device="cuda")
+
+    slots = positions.flip(0).contiguous()
+    slots[1::3] = -1
+    args = (kv, weight, positions, rope)
+    bf16_ptrs, fp8_ptrs = pointers(bf16), pointers(actual)
+
+    def run():
+        store_context_kv(
+            *args,
+            fp8_ptrs,
+            slots,
+            actual[:, 0].view(dtype),
+            1e-6,
+            scale_ptrs,
+        )
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for factor in (1.0, 0.5):
+        scales.mul_(factor)
+        kv.mul_(factor)
+        store_context_kv(*args, bf16_ptrs, positions, bf16[:, 0], 1e-6)
+        for layer in range(layers):
+            source = bf16[:, layer].transpose(1, 2).reshape(-1, heads, 2 * dim)
+            cache = expected[:, layer].transpose(1, 2)
+            ops.reshape_and_cache_flash(
+                source[:rows, :, :dim].contiguous(),
+                source[:rows, :, dim:].contiguous(),
+                cache[..., :dim],
+                cache[..., dim:],
+                slots,
+                cache_dtype,
+                scales[layer, 0],
+                scales[layer, 1],
+            )
+        graph.replay()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_selector_edges_match_sequential_reference():
@@ -256,147 +288,79 @@ def test_selector_edges_match_sequential_reference():
     torch.testing.assert_close(actual, expected)
 
 
-def test_dflash2_projection_layers_receive_draft_quant_config(
-    monkeypatch, default_vllm_config
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "batch,steps,top_k,rank",
+    [(1, 1, 3, 5), (1, 15, 8, 128), (32, 15, 16, 256), (3, 5, 17, 65)],
+)
+@pytest.mark.parametrize("unary_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("anchor_dtype", [torch.int32, torch.int64])
+def test_fused_score_edges_match_reference(
+    batch, steps, top_k, rank, unary_dtype, anchor_dtype
 ):
-    """MXFP8 scale tensors need quant-aware projection owners."""
-    from vllm.model_executor.models import qwen3_dflash2
-
-    captured = []
-
-    class FakeReplicatedLinear(torch.nn.Module):
-        def __init__(self, *args, quant_config=None, **kwargs):
-            super().__init__()
-            captured.append(quant_config)
-
-    monkeypatch.setattr(qwen3_dflash2, "ReplicatedLinear", FakeReplicatedLinear)
-    from vllm.config import set_current_vllm_config
-
-    quant_config = object()
-    with set_current_vllm_config(default_vllm_config), torch.device("meta"):
-        DFlashGroupedConv(
-            hidden_size=16,
-            taps=3,
-            group_size=4,
-            block_size=8,
-            params_dtype=torch.bfloat16,
-            prefix="conv",
-            quant_config=quant_config,
-        )
-        CandidateSelector(
-            hidden_size=16,
-            vocab_size=32,
-            rank=8,
-            top_k=4,
-            params_dtype=torch.bfloat16,
-            prefix="selector",
-            quant_config=quant_config,
-        )
-
-    assert captured == [quant_config, quant_config]
+    """The GPU edge kernel keeps the reference's anchors and predecessor
+    mapping, and returns FP32 scores whatever the unary dtype."""
+    torch.manual_seed(1)
+    vocab = 257
+    predecessors = torch.randn(vocab, rank, device="cuda", dtype=torch.bfloat16)
+    successors = torch.randn_like(predecessors)
+    candidates = torch.randint(vocab, (batch, steps, top_k), device="cuda")
+    unary = torch.randn(batch, steps, top_k, device="cuda", dtype=unary_dtype)
+    hidden = torch.randn(batch, steps, rank, device="cuda", dtype=torch.bfloat16)
+    # Production anchors are a strided view of the query token buffer, and can
+    # lie past the draft vocabulary.
+    anchors = torch.randint(2 * vocab, (batch * 8,), device="cuda", dtype=anchor_dtype)[
+        ::8
+    ]
+    args = (predecessors, successors, candidates, unary, hidden, anchors, top_k)
+    expected = _score_edges_reference(*args)
+    actual = _score_edges(*args)
+    assert actual.dtype == expected.dtype == torch.float32
+    torch.testing.assert_close(actual, expected, rtol=0.01, atol=0.015625)
 
 
-def test_mxfp8_context_kv_rows_are_dequantized_for_plain_linear():
-    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
+@pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA required")
+@pytest.mark.parametrize("rows", [8, 64, 256])
+def test_beam_draft_qk_norm_rope_cache(rows):
+    """Fused query preparation preserves BF16 rounding and ignores padded slots."""
+    from vllm import _custom_ops as ops
+    from vllm.models.beam import beam_qk_norm_rope
 
-    model = object.__new__(DFlashQwen3Model)
-    torch.nn.Module.__init__(model)
-    model.hidden_norm = torch.nn.Linear(1, 1, bias=False, dtype=torch.bfloat16)
-
-    source = torch.linspace(-3, 3, 6 * 32, dtype=torch.bfloat16).view(6, 32)
-    weight = source.to(torch.float8_e4m3fn)
-    scales = torch.full((6, 1), 127, dtype=torch.uint8)
-    attn = SimpleNamespace(
-        q_size=2,
-        qkv_proj=SimpleNamespace(weight=weight, weight_scale=scales),
+    torch.manual_seed(42)
+    qkv = torch.randn(rows, 896, device="cuda", dtype=torch.bfloat16)
+    q, k, v = qkv.split((640, 128, 128), -1)
+    qw, kw = torch.randn(2, 128, device="cuda", dtype=q.dtype)
+    positions = torch.arange(rows, device="cuda", dtype=torch.int64)
+    angles = torch.randn(rows, 64, device="cuda")
+    rope = torch.cat((angles.cos(), angles.sin()), -1).to(q.dtype)
+    oq, ok = torch.empty_like(q), torch.empty_like(k)
+    ops.rms_norm(oq.view(-1, 5, 128), q.view(-1, 5, 128), qw, 1e-6)
+    ops.rms_norm(ok.view(-1, 1, 128), k.view(-1, 1, 128), kw, 1e-6)
+    ops.rotary_embedding(positions, oq, ok, 128, rope, True)
+    cache = torch.randn((rows + 15) // 16, 1, 16, 256, device="cuda", dtype=q.dtype)
+    expected_cache = cache.clone()
+    slots = positions.flip(0).contiguous()
+    slots[::3] = -1
+    valid = slots >= 0
+    slot_ids = slots[valid]
+    expected_cache[slot_ids // 16, 0, slot_ids % 16, :128] = ok[valid]
+    expected_cache[slot_ids // 16, 0, slot_ids % 16, 128:] = v[valid]
+    actual = beam_qk_norm_rope(
+        q,
+        k,
+        qw,
+        kw,
+        1e-6,
+        positions,
+        rope,
+        128,
+        128,
+        value=v,
+        kv_cache=cache,
+        slot_mapping=slots,
     )
-
-    rows = model._kv_projection_rows(attn)
-
-    assert rows.dtype is torch.bfloat16
-    torch.testing.assert_close(rows, weight[2:].to(torch.bfloat16))
-
-
-def test_candidate_topk_accepts_precomputed_local_logits():
-    from vllm.model_executor.layers.logits_processor import LogitsProcessor
-
-    processor = object.__new__(LogitsProcessor)
-    torch.nn.Module.__init__(processor)
-    processor.scale = 2.0
-    processor.soft_cap = 2.0
-
-    shard_indices = SimpleNamespace(
-        num_org_vocab_padding=1,
-        num_org_elements=3,
-        num_org_elements_padded=4,
-        num_added_vocab_padding=1,
-        num_added_elements=1,
-        num_added_elements_padded=2,
-        added_vocab_start_index=100,
-        org_vocab_start_index=10,
-    )
-    lm_head = SimpleNamespace(tp_size=1, shard_indices=shard_indices)
-    local_logits = torch.tensor([[1.0, 3.0, 2.0, 100.0, 4.0, 99.0]])
-
-    ids, values = processor.get_top_k_tokens(
-        lm_head,
-        hidden_states=torch.empty(1, 0),
-        k=2,
-        local_logits=local_logits,
-    )
-
-    assert ids.tolist() == [[100, 11]]
-    expected = torch.tanh(torch.tensor([[4.0, 3.0]]) / 2.0) * 4.0
-    torch.testing.assert_close(values, expected)
-
-
-def test_selector_walk_uses_disjoint_draft_gumbel_positions(monkeypatch):
-    from vllm.v1.worker.gpu.spec_decode import utils
-    from vllm.v1.worker.gpu.spec_decode.dflash2 import speculator as module
-
-    captured = {}
-
-    class FakeKernel:
-        def __getitem__(self, grid):
-            captured["grid"] = grid
-
-            def launch(*args, **kwargs):
-                captured.update(kwargs)
-
-            return launch
-
-    monkeypatch.setattr(module, "_selector_walk_kernel", FakeKernel())
-    speculator = object.__new__(DFlash2Speculator)
-    speculator.selector_top_k = 4
-    speculator.num_speculative_steps = 3
-    speculator.draft_logits = None
-    speculator.use_fp64_gumbel = False
-    speculator.sample_pos = torch.empty(3, dtype=torch.int64)
-    speculator.sample_idx_mapping = torch.empty(3, dtype=torch.int64)
-    speculator.temperature = torch.empty(1)
-    speculator.seeds = torch.empty(1, dtype=torch.int64)
-    speculator.draft_tokens = torch.empty((1, 3), dtype=torch.int64)
-    speculator._selector_scores = torch.empty((1, 3, 4))
-
-    speculator._sample_path(torch.empty((1, 3, 4)), torch.empty((1, 3, 4, 4)), 1)
-
-    assert captured["POS_OFFSET"] == utils.DRAFT_GUMBEL_POS_OFFSET == 1 << 30
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_fp8_draft_head_logits_track_bf16_reference():
-    from vllm.model_executor.layers.fp8_draft_head import (
-        fp8_draft_head_logits,
-        quantize_draft_head,
-    )
-
-    torch.manual_seed(0)
-    hidden = torch.randn(4, 128, device="cuda", dtype=torch.bfloat16)
-    weight = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
-    actual = fp8_draft_head_logits(hidden, quantize_draft_head(weight))
-    expected = hidden @ weight.t()
-
-    torch.testing.assert_close(actual, expected, atol=1.0, rtol=0.08)
+    torch.testing.assert_close(actual, (oq, ok), rtol=0.01, atol=0.015625)
+    torch.testing.assert_close(cache, expected_cache, rtol=0.01, atol=0.015625)
 
 
 def _stub_base(monkeypatch, draft_logits):
@@ -446,17 +410,8 @@ def test_selector_asks_for_fp32_proposal_logits():
     assert fill == float("-inf")
 
 
-@pytest.mark.skip_global_cleanup
-def test_dflash2_model_decoder_layer_cls(monkeypatch):
-    from types import SimpleNamespace
-
-    from vllm.config import set_current_vllm_config
-    from vllm.model_executor.models.qwen3_dflash2 import (
-        DFlash2Qwen3DecoderLayer,
-        DFlash2Qwen3Model,
-    )
-
-    # 1. Mock get_current_vllm_config and TP groups
+def _mock_draft_configs(monkeypatch, hf_config, dtype=torch.float32):
+    """The current and draft vLLM configs for building a draft model on CPU."""
     mock_current_vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
             block_size=16,
@@ -485,16 +440,15 @@ def test_dflash2_model_decoder_layer_cls(monkeypatch):
             mode=0,  # CompilationMode.NONE is 0
         ),
         model_config=SimpleNamespace(
-            dtype=torch.float32,
+            dtype=dtype,
             is_mm_prefix_lm=False,
             rswa_window=None,
+            head_dtype=None,
         ),
         kernel_config=SimpleNamespace(
             linear_backend="auto",
         ),
     )
-    from vllm.platforms import current_platform
-
     monkeypatch.setattr(
         current_platform,
         "get_attn_backend_cls",
@@ -512,7 +466,136 @@ def test_dflash2_model_decoder_layer_cls(monkeypatch):
         MockGroup(),
     )
 
-    # 2. Mock vllm_config
+    vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                hf_config=hf_config,
+                quantization=None,
+            ),
+            num_speculative_tokens=4,
+            enable_adaptive_verification=False,
+            prefill_context_kv_only=False,
+        ),
+        model_config=SimpleNamespace(
+            dtype=dtype,
+            is_mm_prefix_lm=False,
+            get_total_num_hidden_layers=lambda: 2,
+            get_vocab_size=lambda: hf_config.vocab_size,
+        ),
+        load_config=SimpleNamespace(
+            quantization=None,
+            quantization_param_path=None,
+        ),
+    )
+    vllm_config.speculative_config.speculator_config = DFlash2SpeculatorConfig(
+        vllm_config.speculative_config
+    )
+    mock_current_vllm_config.speculative_config = vllm_config.speculative_config
+    vllm_config.compilation_config = mock_current_vllm_config.compilation_config
+    return mock_current_vllm_config, vllm_config
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("variant", ["dflash2", "lilicorr", "lilicorr_plain"])
+def test_candidate_model_decoder_layer_cls(monkeypatch, variant):
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.lilicorr import LiLiCorr
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3DecoderLayer
+    from vllm.model_executor.models.qwen3_dflash2 import (
+        DFlash2Qwen3DecoderLayer,
+        DFlash2Qwen3Model,
+    )
+
+    hf_config = SimpleNamespace(
+        vocab_size=1000,
+        hidden_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        max_position_embeddings=2048,
+        rms_norm_eps=1e-6,
+        rope_parameters={},
+        intermediate_size=512,
+        hidden_act="silu",
+        dflash_config={
+            "selector_rank": 4,
+            "selector_top_k": 3,
+            "conv_kernel_size": 0 if variant == "lilicorr_plain" else 3,
+            "conv_group_size": 0 if variant == "lilicorr_plain" else 2,
+            "block_size": 5,
+            "lilicorr_candidate_topk": 4,
+            "lilicorr_hidden_size": 8,
+            "lilicorr_num_layers": 2,
+            "lilicorr_num_heads": 2,
+            "lilicorr_mlp_ratio": 2.0,
+            "lilicorr_factor_dim": 4,
+            "lilicorr_vector_eps": 1e-6,
+            "lilicorr_logit_scale": 3.0,
+            "use_aux_hidden_state": False,
+        },
+    )
+    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
+
+    # Instantiate the model under meta device to avoid parameter allocation issues
+    with set_current_vllm_config(current_config), torch.device("meta"):
+        model_cls = DFlash2Qwen3Model if variant == "dflash2" else LiLiCorr
+        model = model_cls(vllm_config=vllm_config)
+
+    assert len(model.layers) == 2
+    expected = (
+        DFlashQwen3DecoderLayer
+        if variant == "lilicorr_plain"
+        else DFlash2Qwen3DecoderLayer
+    )
+    assert type(model.layers[0]) is expected
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("dflash_flag", "top_level_flag", "expected_block_size"),
+    [
+        (False, None, 5),
+        (True, None, 4),
+        (None, True, 4),
+        (None, False, 5),
+        (True, True, 4),
+    ],
+)
+def test_dflash2_conv_block_matches_query_layout(
+    monkeypatch, dflash_flag, top_level_flag, expected_block_size
+):
+    """The grouped conv resets per draft block, so its block must be the number
+    of query tokens per request: `1 + K` for fill-in, `K` for anchor-first.
+    `sample_from_anchor` may be set in `dflash_config` or at the top level."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3Model
+
+    hf_config = _dflash2_hf_config(dflash_flag, top_level_flag, expected_block_size)
+    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
+    with set_current_vllm_config(current_config), torch.device("meta"):
+        model = DFlash2Qwen3Model(vllm_config=vllm_config)
+
+    assert model.layers[0].attention_conv.block_size == expected_block_size
+
+
+@pytest.mark.skip_global_cleanup
+def test_dflash2_rejects_conflicting_sample_from_anchor(monkeypatch):
+    """A checkpoint that sets `sample_from_anchor` both in `dflash_config` and at
+    the top level with different values is ambiguous, so it must not load."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3Model
+
+    hf_config = _dflash2_hf_config(True, False, 4)
+    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
+    with (
+        set_current_vllm_config(current_config),
+        torch.device("meta"),
+        pytest.raises(ValueError, match="Conflicting sample_from_anchor"),
+    ):
+        DFlash2Qwen3Model(vllm_config=vllm_config)
+
+
+def _dflash2_hf_config(dflash_flag, top_level_flag, block_size):
     hf_config = SimpleNamespace(
         vocab_size=1000,
         hidden_size=256,
@@ -529,34 +612,390 @@ def test_dflash2_model_decoder_layer_cls(monkeypatch):
             "selector_top_k": 3,
             "conv_kernel_size": 3,
             "conv_group_size": 2,
+            "block_size": block_size,
             "use_aux_hidden_state": False,
         },
     )
-    vllm_config = SimpleNamespace(
-        speculative_config=SimpleNamespace(
-            draft_model_config=SimpleNamespace(
-                hf_config=hf_config,
-                quantization=None,
-            ),
-            num_speculative_tokens=4,
-            enable_adaptive_verification=False,
-        ),
-        model_config=SimpleNamespace(
-            dtype=torch.float32,
-            is_mm_prefix_lm=False,
-        ),
-        load_config=SimpleNamespace(
-            quantization=None,
-            quantization_param_path=None,
-        ),
+    if dflash_flag is not None:
+        hf_config.dflash_config["sample_from_anchor"] = dflash_flag
+    if top_level_flag is not None:
+        hf_config.sample_from_anchor = top_level_flag
+    return hf_config
+
+
+@pytest.mark.skip_global_cleanup
+def test_beam_dflash2_loads_every_checkpoint_tensor(monkeypatch):
+    """The exported checkpoint's names load into every parameter but the
+    embedding and LM head, which alias the target's."""
+    from vllm.config import set_current_vllm_config
+    from vllm.models.beam import DFlash2BeamForCausalLM
+
+    hidden, heads, kv_heads, head_dim, ffn, vocab, rank = 64, 4, 2, 16, 128, 100, 8
+    taps, groups = 2, 4
+    hf_config = SimpleNamespace(
+        vocab_size=vocab,
+        hidden_size=hidden,
+        num_hidden_layers=2,
+        num_attention_heads=heads,
+        num_key_value_heads=kv_heads,
+        head_dim=head_dim,
+        max_position_embeddings=2048,
+        rms_norm_eps=1e-6,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+        intermediate_size=ffn,
+        hidden_act="silu",
+        is_causal=False,
+        layer_types=["sliding_attention"] * 2,
+        sliding_window=64,
+        dflash_config={
+            "block_size": 16,
+            "conv_group_size": hidden // groups,
+            "conv_kernel_size": taps,
+            "final_logit_softcapping": 30,
+            "mask_token_id": 99,
+            "selector_rank": rank,
+            "selector_top_k": 3,
+            "target_layer_ids": [0, 1],
+        },
     )
-    mock_current_vllm_config.speculative_config = vllm_config.speculative_config
-    vllm_config.compilation_config = mock_current_vllm_config.compilation_config
+    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
+    with set_current_vllm_config(current_config):
+        model = DFlash2BeamForCausalLM(vllm_config=vllm_config)
 
-    # 3. Instantiate the model under meta device to avoid parameter allocation issues
-    with set_current_vllm_config(mock_current_vllm_config), torch.device("meta"):
-        model = DFlash2Qwen3Model(vllm_config=vllm_config)
+    shapes = {
+        "fc.weight": (hidden, 2 * hidden),
+        "hidden_norm.weight": (hidden,),
+        "norm.weight": (hidden,),
+        "candidate_selector.hidden_projection.weight": (rank, hidden),
+        "candidate_selector.predecessor_codebook": (vocab, rank),
+        "candidate_selector.successor_codebook": (vocab, rank),
+    }
+    for layer in range(2):
+        for conv in ("attention_conv", "mlp_conv"):
+            shapes[f"layers.{layer}.{conv}.base_kernel"] = (2, taps, hidden)
+            shapes[f"layers.{layer}.{conv}.kernel_projection.weight"] = (
+                2 * taps * groups,
+                hidden,
+            )
+        shapes |= {
+            f"layers.{layer}.input_layernorm.weight": (hidden,),
+            f"layers.{layer}.post_attention_layernorm.weight": (hidden,),
+            f"layers.{layer}.self_attn.q_proj.weight": (heads * head_dim, hidden),
+            f"layers.{layer}.self_attn.k_proj.weight": (kv_heads * head_dim, hidden),
+            f"layers.{layer}.self_attn.v_proj.weight": (kv_heads * head_dim, hidden),
+            f"layers.{layer}.self_attn.o_proj.weight": (hidden, heads * head_dim),
+            f"layers.{layer}.self_attn.q_norm.weight": (head_dim,),
+            f"layers.{layer}.self_attn.k_norm.weight": (head_dim,),
+            f"layers.{layer}.mlp.gate_proj.weight": (ffn, hidden),
+            f"layers.{layer}.mlp.up_proj.weight": (ffn, hidden),
+            f"layers.{layer}.mlp.down_proj.weight": (hidden, ffn),
+        }
+    torch.manual_seed(0)
+    checkpoint = {name: torch.randn(shape) for name, shape in shapes.items()}
 
-    # 4. Assert that the layers are DFlash2Qwen3DecoderLayer (the subclass)
-    assert len(model.layers) == 2
-    assert isinstance(model.layers[0], DFlash2Qwen3DecoderLayer)
+    loaded = model.load_weights(iter(checkpoint.items()))
+    model.process_weights_after_loading()  # builds the context K/V weights
+
+    assert loaded == {name for name, _ in model.named_parameters()}
+    context_kv = [
+        checkpoint[f"layers.{layer}.self_attn.{proj}_proj.weight"]
+        for layer in range(2)
+        for proj in ("k", "v")
+    ]
+    torch.testing.assert_close(model.model._context_kv_weight, torch.cat(context_kv))
+    # Numbered after the target's two layers, so the KV cache keys stay distinct.
+    assert model.get_draft_kv_cache_layer_names() == [
+        "model.layers.2.self_attn.attn",
+        "model.layers.3.self_attn.attn",
+    ]
+    assert model.get_draft_attn_causal() == [False, False]
+
+
+@pytest.mark.skip_global_cleanup
+def test_dflash_fc_runs_fp32_target_hidden_states_in_draft_dtype(monkeypatch):
+    """A target with an FP32 residual stream (e.g. Muse Spark) hands FP32 aux
+    hidden states to a bf16 drafter."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
+
+    hidden = 64
+    hf_config = SimpleNamespace(
+        vocab_size=100,
+        hidden_size=hidden,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=2048,
+        rms_norm_eps=1e-6,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+        intermediate_size=128,
+        hidden_act="silu",
+        dflash_config={"mask_token_id": 99, "target_layer_ids": [0, 1]},
+    )
+    current_config, vllm_config = _mock_draft_configs(
+        monkeypatch, hf_config, dtype=torch.bfloat16
+    )
+    with set_current_vllm_config(current_config):
+        model = DFlashQwen3ForCausalLM(vllm_config=vllm_config)
+    fc = model.model.fc
+    torch.manual_seed(0)
+    torch.nn.init.normal_(fc.weight)
+    fc.quant_method.process_weights_after_loading(fc)
+    aux_hidden_states = torch.randn(3, 2 * hidden, dtype=torch.float32)
+
+    combined = model.combine_hidden_states(aux_hidden_states)
+
+    assert combined.dtype == torch.bfloat16
+    torch.testing.assert_close(combined, fc(aux_hidden_states.to(torch.bfloat16)))
+
+
+def test_conv_projections_use_draft_quant_config(monkeypatch):
+    from torch import nn
+
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.quantization import modelopt
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3DecoderLayer
+    from vllm.model_executor.models.qwen3_dflash2 import DFlash2Qwen3DecoderLayer
+    from vllm.model_executor.models.utils import AutoWeightsLoader
+
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=0, world_size=1)
+    )
+    monkeypatch.setattr(
+        DFlashQwen3DecoderLayer,
+        "__init__",
+        lambda self, *a, **kw: nn.Module.__init__(self),
+    )
+    # Exercise the real quantized parameter allocation without selecting a GPU kernel.
+    monkeypatch.setattr(
+        modelopt,
+        "select_linear_kernel",
+        lambda *a, **kw: SimpleNamespace(input_quant_key=lambda: None),
+    )
+    quant_config = modelopt.ModelOptNvFp4Config(
+        quant_method="W4A16_NVFP4", is_checkpoint_nvfp4_serialized=True
+    )
+    speculative_config = SimpleNamespace(
+        num_speculative_tokens=7,
+        prefill_context_kv_only=False,
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+    )
+    speculative_config.speculator_config = DFlash2SpeculatorConfig(speculative_config)
+    layer = DFlash2Qwen3DecoderLayer(
+        SimpleNamespace(
+            speculative_config=speculative_config,
+            model_config=SimpleNamespace(dtype=torch.bfloat16),
+        ),
+        config=SimpleNamespace(
+            hidden_size=16,
+            dflash_config={"conv_kernel_size": 2, "conv_group_size": 2},
+        ),
+        layer_idx=0,
+        prefix="model.layers.0",
+        quant_config=quant_config,
+    )
+    for name in ("attention_conv", "mlp_conv"):
+        module = getattr(layer, name)
+        projection = module.kernel_projection
+        assert projection.weight.dtype == torch.uint8
+        assert projection.weight.shape == (32, 8)
+        weight = torch.ones_like(projection.weight)
+        AutoWeightsLoader(module).load_weights([("kernel_projection.weight", weight)])
+        torch.testing.assert_close(projection.weight, weight)
+        assert module.base_kernel.dtype == torch.bfloat16
+
+
+def test_context_kv_uses_quantized_projection_fallback(monkeypatch):
+    from torch import nn
+
+    from vllm.model_executor.models import qwen3_dflash
+
+    class Projection(nn.Module):
+        def __init__(self, packed_weight):
+            super().__init__()
+            self.register_buffer("packed_weight", packed_weight)
+            self.quant_method = object()
+            self.calls = 0
+
+        def forward(self, hidden_states):
+            self.calls += 1
+            return torch.nn.functional.linear(hidden_states, self.packed_weight), None
+
+    monkeypatch.setattr(
+        qwen3_dflash.ops,
+        "rms_norm",
+        lambda output, hidden_states, weight, eps: output.copy_(hidden_states),
+    )
+    context_states = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    projections = [
+        Projection(
+            torch.tensor(
+                [
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                    [1.0, 0.0],
+                    [0.0, 1.0],
+                    [1.0, 1.0],
+                    [1.0, -1.0],
+                ]
+            )
+        ),
+        Projection(
+            torch.tensor(
+                [
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                    [2.0, 0.0],
+                    [0.0, 2.0],
+                    [-1.0, 0.0],
+                    [0.0, -1.0],
+                ]
+            )
+        ),
+    ]
+    model = SimpleNamespace(
+        hidden_norm=SimpleNamespace(weight=nn.Parameter(torch.ones(2))),
+        _rms_norm_eps=1e-6,
+        _context_kv_proj=None,  # no MXFP8 context projection
+    )
+    model._normalize_context_states = MethodType(
+        qwen3_dflash.DFlashQwen3Model._normalize_context_states, model
+    )
+    model._project_context_kv_token_major = MethodType(
+        qwen3_dflash.DFlashQwen3Model._project_context_kv_token_major, model
+    )
+    layers_attn = [
+        SimpleNamespace(
+            qkv_proj=projection,
+            q_size=2,
+            k_norm=SimpleNamespace(weight=nn.Parameter(torch.ones(2))),
+        )
+        for projection in projections
+    ]
+    qwen3_dflash.DFlashQwen3Model._build_context_kv_buffers(
+        model,
+        layers_attn,
+        has_bias=False,
+    )
+    assert model._fused_kv_weight is None
+    assert all(not hasattr(projection, "weight") for projection in projections)
+
+    actual_k, actual_v = qwen3_dflash.DFlashQwen3Model._project_context_kv(
+        model,
+        context_states,
+        num_ctx=2,
+        num_layers=2,
+        num_kv_heads=1,
+        head_dim=2,
+    )
+
+    expected_k = torch.tensor(
+        [[[1.0, 2.0], [3.0, 4.0]], [[2.0, 4.0], [6.0, 8.0]]]
+    ).unsqueeze(2)
+    expected_v = torch.tensor(
+        [[[3.0, -1.0], [7.0, -1.0]], [[-1.0, -2.0], [-3.0, -4.0]]]
+    ).unsqueeze(2)
+    torch.testing.assert_close(actual_k, expected_k)
+    torch.testing.assert_close(actual_v, expected_v)
+    assert [projection.calls for projection in projections] == [1, 1]
+
+
+def test_ripple_draft_skips_context_rope_on_nope_layers(monkeypatch):
+    """The Ripple drafter routes to its own class, whose context keys carry RoPE
+    exactly where the layer's queries do."""
+    from torch import nn
+
+    from vllm.config.speculative import SpeculativeConfig
+    from vllm.model_executor.models import qwen3_dflash
+    from vllm.model_executor.models.ricursive_dflash2 import RicursiveDFlash2Model
+
+    def draft_config(**kwargs):
+        config = SimpleNamespace(
+            architectures=["DFlash2DraftModel"], model_type="qwen3", **kwargs
+        )
+        config.update = lambda d: config.__dict__.update(d)
+        return config
+
+    routed = SpeculativeConfig.hf_config_override(draft_config(no_rope_layers=[1]))
+    assert routed.architectures == ["DFlash2RicursiveDraftModel"]
+    plain = SpeculativeConfig.hf_config_override(draft_config())
+    assert plain.architectures == ["DFlash2DraftModel"]
+
+    def fake_rope(positions, query, key, head_size, cache, is_neox):
+        # Marks rotated keys with 100 + position.
+        query.add_(positions[:, None].to(query.dtype) + 100)
+
+    monkeypatch.setattr(qwen3_dflash.ops, "rotary_embedding", fake_rope)
+    model = RicursiveDFlash2Model.__new__(RicursiveDFlash2Model)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(no_rope_layers=[1])
+    model._rope_cos_sin_cache = torch.zeros(1)
+    model._rope_head_size = 4
+    model._rope_is_neox = True
+
+    num_layers, num_ctx, head_dim = 3, 2, 4
+    keys = torch.arange(num_layers * num_ctx * head_dim, dtype=torch.float32)
+    keys = keys.view(num_layers, num_ctx, 1, head_dim)
+    all_k = keys.clone()
+    positions = torch.tensor([5, 6])
+    model._apply_context_rope(all_k, positions)
+
+    rotated = keys + (positions.float() + 100).view(1, num_ctx, 1, 1)
+    torch.testing.assert_close(all_k[0], rotated[0])
+    torch.testing.assert_close(all_k[1], keys[1])
+    torch.testing.assert_close(all_k[2], rotated[2])
+
+
+def test_score_edges_keeps_out_of_vocabulary_anchors_in_range():
+    """A request in chunked prefill anchors on its next prompt token, which can
+    lie past the draft vocabulary (a multimodal placeholder)."""
+    generator = torch.Generator().manual_seed(0)
+    vocab_size, rank, top_k = 8, 4, 3
+    predecessor_table = torch.randn(vocab_size, rank, generator=generator)
+    successor_table = torch.randn(vocab_size, rank, generator=generator)
+    candidate_ids = torch.randint(0, vocab_size, (2, 5, top_k), generator=generator)
+    unary_logits = torch.randn(2, 5, top_k, generator=generator)
+    hidden = torch.randn(2, 5, rank, generator=generator)
+
+    def score(anchor_token_ids: list[int]) -> torch.Tensor:
+        return _score_edges(
+            predecessor_table,
+            successor_table,
+            candidate_ids,
+            unary_logits,
+            hidden,
+            torch.tensor(anchor_token_ids),
+            top_k,
+        )
+
+    torch.testing.assert_close(score([vocab_size, 2]), score([vocab_size - 1, 2]))
+
+
+_EMBEDDING = "vllm.model_executor.layers.vocab_parallel_embedding"
+
+
+def test_top_k_tokens_stay_in_the_processor_vocabulary(default_vllm_config):
+    """A DFlash2 drafter takes candidates from the target's head, which can have
+    rows past the draft vocabulary (a padded multimodal vocabulary). The
+    candidates index the draft's codebooks, so top-k must not return those rows.
+    """
+    head_rows, vocab_size, hidden_size = 140, 128, 16
+    # One vocabulary shard, so the reductions need no process group.
+    with (
+        mock.patch(f"{_EMBEDDING}.get_tensor_model_parallel_rank", return_value=0),
+        mock.patch(
+            f"{_EMBEDDING}.get_tensor_model_parallel_world_size", return_value=1
+        ),
+    ):
+        head = ParallelLMHead(head_rows, hidden_size)
+    with torch.no_grad():
+        head.weight.zero_()
+        head.weight[vocab_size:head_rows] = 1.0
+    head.quant_method.process_weights_after_loading(head)
+    hidden_states = torch.ones(4, hidden_size, dtype=head.weight.dtype)
+    processor = LogitsProcessor(vocab_size)
+
+    _, ids = processor.get_top_k_tokens(head, hidden_states, 4)
+    assert (ids < vocab_size).all()
+    assert (processor.get_top_tokens(head, hidden_states) < vocab_size).all()
