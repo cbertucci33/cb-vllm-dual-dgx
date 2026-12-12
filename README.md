@@ -1,20 +1,7 @@
 # cb-vllm-dual-dgx
 
-Based on vLLM 0.34.
+In flight on this branch:
 
-## Validated models
-
-Single node
-
-- Ling 3.2 Air
-- Qwen 3.8 Flash Next
-- LFM 3 Omni
-
-Dual node
-
-- Hy4 Flash
-
-## Validated quantization formats
-
-- EXL3 quants
-- NVIDIA FP4 Local quants
+- Ernie 5.5 Flash
+- Custom Ling 3.2 Air Engram build
+- Other models and features under validation
