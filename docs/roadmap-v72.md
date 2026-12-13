@@ -80,3 +80,5 @@ is upstream now.
 
 Dropped: GLM-4.7, Qwen3.5/3.6, Nemotron, Step, DiffusionGemma, Inkling-1 and all
 other model-specific mods.
+
+> Project reference copy: `.openclaw/workspace/docs/v72-roadmap.md` (baseline, rejected options, open items).
