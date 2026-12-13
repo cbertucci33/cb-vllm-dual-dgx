@@ -1,80 +1,83 @@
-# v72 roadmap — vLLM 0.35 + libraries + eugr patchset
+# v72 roadmap (corrected) — vLLM 0.35, target models, version choices
 
-Sources: v71 image build log (`build-71.log`, node-1 spark-vllm-docker),
-vLLM v0.35.0 requirements/pyproject (fetched), eugr README mods section and
-`docker/patch_*.py` list, our own plugin inventory.
+Basis for version choices, in this order:
+1. vLLM v0.35.0 `requirements/common.txt`, `requirements/cuda.txt`, `pyproject.toml`
+2. eugr/spark-vllm-docker `main` Dockerfile (fetched 2026-12-13): CUDA 13.0.2,
+   TORCH_VERSION=2.14.0, TORCHVISION=0.29.0, TORCHAUDIO=2.11.0, CUTLASS_DSL=4.7.0,
+   TORCH_CUDA_ARCH_LIST=12.1a, FLASHINFER_REF=main (source build), VLLM_REF=main
+3. EXL3 plugin ABI: exllamav3_ext is compiled against the same torch/CUDA as the
+   runner; it does not depend on flashinfer or transformers.
 
-Decision rules used:
-- **Pin** anything in the compiled/runtime ABI: torch trio, CUDA, flashinfer,
-  tvm-ffi, cutlass-dsl, triton, numba, xgrammar, and the vLLM-pinned kernel libs.
-- **Latest within vLLM's bound** for pure-Python/loading utilities: transformers
-  (chosen 5.24.1, tested in v71), fastsafetensors, instanttensor, ray, hub libs.
-- **Core** = must be inside the image (build-time kernel/arch patches, vLLM
-  itself). **Plugin** = attached at runtime through entry points/mods, never
-  editing the vLLM tree.
+No "it worked in v71" arguments are used. Where vLLM's pin is older than eugr
+or an upstream fix exists, the newer one is chosen and the risk stated.
 
-## A. Core runtime stack
+## Model support in vLLM 0.35 core (verified paths)
 
-| Library | version | core or plugin? | why this version | why core/plugin | risks |
+| Model | Upstream implementation | core/plugin |
+|---|---|---|
+| GLM 5.3 Flash | `vllm/models/glm5next` + recipe `GLM-5.3-Flash.yaml` | core |
+| Qwen 3.8 Flash Next | implemented under `qwen4_exp`; recipe `Qwen3.8-Flash-Next.yaml`, eval configs under `tests/evals/qwen4_exp` | core |
+| Qwen 4 | `vllm/models/qwen4_exp` | core |
+| Hy4 Flash | `vllm/models/hy_v4_flash` (+ DFly, engram, mrope) | core |
+| Ernie 5.5 Flash | recipe `ERNIE-5.5-Flash.yaml`; `ernie45_moe`, `ernie_mtp` | core (verify exact 5.5 arch mapping at load) |
+| Inkling 2 Mini / Small | `vllm/models/inkling2` + recipes | core |
+| DeepSeek v4 Flash | `vllm/models/deepseek_v4` | core |
+| DeepSeek v4.1 Flash | `vllm/models/deepseek_v41` (engram, mhc, dspark, specialized decode) | core |
+| MiMo v2.6 Flash | `mimo_v2` + recipe `MiMo-V2.6-Flash-RL.yaml` | core |
+| MiniMax v3.1 Flash | `vllm/models/minimax_m3` + recipe `MiniMax-M3.1-Flash.yaml` | core |
+| Ling 3.2 Air | `bailing_moe_v3` (+ mtp, vl) | core |
+| Gemma 4 | `gemma4`, `gemma4_mtp`, `gemma4_dspark` | core |
+| LFM 3 | `lfm3`, `lfm3_omni`, `lfm3_vl` | core |
+| Nex N3 | absent from vLLM 0.35 and eugr | **plugin** |
+
+Additionally, every model below is only servable in our checkpoints through the
+**EXL3 quantization backend**, which upstream vLLM does not have: that stays a
+**plugin** for all of them.
+
+## Library table
+
+| Library | version | core/plugin | why this version (v0.35 pin / eugr / EXL3) | why core/plugin | risks |
 |---|---|---|---|---|---|
-| vLLM | 0.35.0 (tag v0.35.0) | core | Target baseline; ships `vllm/models/hy_v4` + `hy_v4_flash` (verified in repo tree) | It is the runner | API churn breaks eugr patches and our plugins; sm121 not in stock kernels |
-| PyTorch | 2.14.0+cu130 | core | v0.35 pin; same as v71 | ABI for every kernel | aarch64 cu130 wheels; flashinfer must rebuild against it |
-| torchvision | 0.29.2 | core | v0.35 pin (v71 had 0.29.0) | Matches torch | none on GB10 |
-| torchaudio | 2.11.1 | core | v0.35 pin (v71 2.11.0) | Matches torch | minor |
-| triton | 3.8.0 (torch-bundled) | core | v71 used 3.8.0; vLLM does not pin separately | Kernel compiler | Must not drift from torch |
-| FlashInfer | 0.7.6.post1, source build | core (build) | v0.35 pin; must compile sm121 cubin + jit caches (v71 shipped 0.7.7) | Attention/MLA kernels | Cold-build deadlock seen before; source build is fragile |
-| CUDA toolkit | 13.0.2 devel ubuntu24.04 | core | eugr base image; matches cu130 wheels | Build environment | Large image; toolchain pin |
-| NCCL | sm121 gencode; system libnccl redirect | core | eugr pin; fixes DGX Spark multi-node hangs (vllm#42354) | Fabric TP | Silent multi-node hang if mismatch |
-| transformers | 5.24.1 | core | Inside 0.35 window (>=5.16.1,<5.26); v71-proven | Model configs/tokenizers | 5.25/5.26 untested against our model code |
-| nvidia-cutlass-dsl[cu13] | 4.8.0 | core | v0.35 pin (v71 4.7.0) | FA4 cute kernels | Coupled to flashinfer build |
-| apache-tvm-ffi | 0.1.11 | core | v0.35 pin (v71 0.1.12 — downgrade) | FlashInfer JIT | Skew with flashinfer |
-| tilelang | 0.1.12 | core | v0.35 pin | Kernel DSL | new dep |
-| quack-kernels | 0.6.5 | core | v0.35 pin (FA4/MSA) | Required by 0.35 | Little field data |
-| humming-kernels[cu13] | 0.1.20 | core | v0.35 pin (quant GEMM) | Required by 0.35 | Little field data |
-| tokenspeed-mla | 2.0.3 | core | v0.35 pin; replaces v71's tokenspeed-triton 3.9.10 | MLA spec decode | Different package/API |
-| nvidia-cudnn-frontend | >=1.33.0 | core | v0.35 pin; pairs with eugr cap patch | Conv/attention | Patch interplay |
-| nvtx | 0.2.15 | core | v0.35 pin | Profiling | trivial |
-| numba | 0.65.0 | core | v0.35 pin | N-gram spec decode | LLVM/numPy coupling |
-| xgrammar | 0.2.9 | core | v0.35 pin | Structured output | — |
-| fastapi[standard] | >=0.133.0,<0.137.0 | core | v0.35 window | API server | eugr override uses same window |
-| safetensors | >=0.6.2 | core | MXFP4 dtypes | Loading | — |
-| fastsafetensors | >=0.3.3 (latest) | core | v0.35 min; load speed | Dependency | API drift minor |
-| instanttensor | >=0.2.2 (latest) | core | v0.35 min; used in v71 | Fast loading | eugr zero-copy mod risk |
-| ray[default] | latest 2.x | core (optional) | Not pinned by vLLM; only for Ray multi-node | Orchestration | Drift vs vLLM ray utils |
+| vLLM | 0.35.0 (tag) | core | Chosen baseline; ships the 13 of 14 target models above | Runner | API churn vs plugins; sm121 not in stock build |
+| PyTorch | 2.14.0+cu130 | core | v0.35 pin; eugr main also 2.14.0; EXL3 ext must compile against it | ABI | Newer torch breaks both vLLM and ext ABI |
+| torchvision | 0.29.2 | core | v0.35 pin (eugr still ships 0.29.0) | Matches torch | minor |
+| torchaudio | 2.11.1 | core | v0.35 pin (eugr 2.11.0) | Matches torch | minor |
+| triton | 3.8.0 (torch-bundled) | core | Torch pin; no independent newer in either source | Kernels | Must match torch |
+| FlashInfer | source main, pinned commit | core (build) | v0.35 pins 0.7.6.post1 (no sm121); eugr builds source for 12.1a — only path to sm121 | Attention/MLA kernels | API drift vs vLLM pin; build fragility |
+| CUDA | 13.0.2 devel ubuntu24.04 | core | Same in vLLM wheel matrix and eugr | Build env | large image |
+| NCCL | sm121 gencode + system-lib redirect | core | eugr; upstream fix for Spark multi-node hangs | Fabric TP | silent hang if lost |
+| transformers | newest < 5.26 (5.25.x) | core | v0.35 window >=5.16.1,<5.26; choose newest allowed, not v71's 5.24.1 | Model configs/tokenizers | Newest-untested; can pin back if a model regresses |
+| nvidia-cutlass-dsl[cu13] | 4.8.0 | core | v0.35 pin (eugr 4.7.0 is older) | FA4 kernels | Coupled to flashinfer |
+| apache-tvm-ffi | 0.1.11 | core | v0.35 pin | FlashInfer JIT | skew with flashinfer |
+| tilelang | 0.1.12 | core | v0.35 pin | kernel DSL | new dep |
+| quack-kernels | 0.6.5 | core | v0.35 pin | required by 0.35 | little field data |
+| humming-kernels[cu13] | 0.1.20 | core | v0.35 pin | quant GEMM | little field data |
+| tokenspeed-mla | 2.0.3 | core | v0.35 pin (supersedes v71's tokenspeed-triton) | MLA spec decode | new API |
+| nvidia-cudnn-frontend | latest >=1.33.0 | core | v0.35 pin | attention | eugr cap patch interplay |
+| nvtx | 0.2.15 | core | v0.35 pin | profiling | — |
+| numba | 0.65.0 | core | v0.35 pin | n-gram spec | LLVM coupling |
+| xgrammar | 0.2.9 | core | v0.35 pin | structured output | — |
+| fastapi[standard] | newest within >=0.133,<0.137 | core | v0.35 window | API server | — |
+| safetensors | latest >=0.6.2 | core | v0.35 floor for MXFP4/F4 dtypes | loading | — |
+| fastsafetensors | latest | core | v0.35 floor 0.3.3; loading speed | dep | minor |
+| instanttensor | latest | core | v0.35 floor 0.2.2; eugr mods depend on it | loading | zero-copy mod risk |
+| ray[default] | latest 2.x | core (optional) | only if Ray multi-node is used | orchestration | drift |
+| exllamav3/ext (EXL3) | v1.7.2 source | plugin | Only backend for our EXL3 checkpoints; needs torch 2.14 ABI | Must not touch core again | API churn; rebuild per torch; today's hang came from here |
+| Nex N3 arch | our nex_n3 (post-scrub) | plugin | Only unsupported target model | core stays upstream | needs future re-port; no MTP |
 
-## B. eugr patchset (baseline: eugr/main 622cb10, 2026-12-09)
+## eugr changes that matter for this model set
 
-| Change | version/ref | core or plugin? | why | why core/plugin | risks |
-|---|---|---|---|---|---|
-| SM12x build target (TORCH_CUDA_ARCH_LIST=12.1a, NCCL gencode) | eugr Dockerfile | core | GB10 is sm121; stock builds omit it | Build-time only | Rebuild must carry it; silent sm90 fallback |
-| preserve_sm12x_target | docker patch | core | Keeps 12.1a when vLLM sets archs | Build-time source | Drifts per release |
-| FlashInfer source build (sm121 cubin + jit) | Dockerfile | core | Wheels lack sm121 | Kernel build | Fragile; long build |
-| b12x series (exp-b12x, scale swizzle, c128a topk, moe tuning memory/batch) | docker patches | core | B12X DSv4 kernels on Spark | Kernel-level | Experimental; rebase to 0.35 unknown |
-| spark KV/memory family (spark_kv_cache_cleanup, startup_heap_trim, gpu-mem-util-gb, kv-cache-prealloc-cleanup, uma-fix, drop-caches) | patches + mods | mixed: startup patches core, policy mods plugin | Unified-memory KV sizing on GB10 | Startup path must be in-image; policy is runtime | Memory accounting changes each release |
-| sm120_cooperative_topk, swa_block_size, topk_softplus_sqrt, cudnn_frontend | docker patches | core | sm120 correctness fixes | Build/source | Rebase per release |
-| routed_experts_weight_shape, autogptq symmetric MoE qzeros | docker patches | core | MoE weight loading correctness | Source | Only if those formats are used |
-| instanttensor-zero-copy, instanttensor-hybrid-draft-loader | runtime mods | plugin | Load speed, draft weights | Opt-in runtime | Experimental |
-| memory-profile, drop-caches | runtime mods | plugin | Diagnostics / cache hygiene | Runtime | none |
-| Model packs: GLM fixes, Qwen templates/autoround/marlin/coder, Nemotron, Step-3.7, DiffusionGemma, Inkling, radixark-dspark, dspark-instanttensor | runtime mods | plugin (per model) | Only if we serve those models | Keep core clean | Drift; not needed for Hy4/Ernie |
-| use-official-vllm / use-ngc-vllm | runtime mods | plugin | Base-image compatibility (git, earlyoom, NCCL redirect) | Runtime | — |
-| apply-vllm-pr (runtime PR layering) | tooling | plugin-style | Python-only PRs without rebuild | Runtime | Rejected for CUDA/source changes |
+| Change | core/plugin | why |
+|---|---|---|
+| SM12x build target (12.1a, NCCL gencode) | core | GB10 sm121; stock builds omit it |
+| FlashInfer source build for sm121 | core | wheels lack 12.1 |
+| NCCL system-lib redirect | core | multi-node Spark hang fix |
+| preserve_sm12x_target, sm120_cooperative_topk, swa_block_size, cudnn_frontend | core | sm120 correctness |
+| b12x series | core (only if 0.35 + DSv4/Hy4 need it) | must be diffed against 0.35 before carrying |
+| spark KV/memory family (kv cleanup, heap trim, gpu-mem-util-gb, prealloc, uma-fix, drop-caches) | mixed | unified-memory KV sizing |
+| routed_experts_weight_shape | core | MoE loading correctness |
+| instanttensor zero-copy / hybrid draft | plugin | load speed |
+| memory-profile | plugin | diagnostics |
 
-## C. Our own plugins
-
-| Library | version | core or plugin? | why this version | why core/plugin | risks |
-|---|---|---|---|---|---|
-| EXL3 quantization (exl3.py + ext) | our branch, post-restore | plugin | Must not patch core again | Today's defect came from editing core | vLLM API churn; ext rebuild per torch |
-| Ernie stack: vllm-ernie / spark-ernie-vllm-plugin / ernie-5.5-dgx-spark | 0.1.0 / 0.1.0 / 0.6.0 | plugin | Working set extracted from ernie-32 | Model support | v71 gaps: sink backend routing, kv_cache_packing |
-| Hy4 / DFly | upstream 0.35 | core | Now baked in | vLLM owns it | Drop our loader; verify feature parity |
-| Ling PLE/engram | parked | plugin | Model-specific graft | Core stays clean | Needs re-port; perf work separate |
-| Nex N3 | parked | plugin | Arch-only, no MTP | Core stays clean | Revisit when final weights ship |
-| Parsers (ling3, ernie5) | ours | plugin | Model-specific | Core stays clean | Parser API drift |
-
-## Open decisions
-
-1. FlashInfer: build exactly 0.7.6.post1 from source (matches vLLM pin) or keep
-   v71's 0.7.7? Recommendation: start with the pin, prove it, then try 0.7.7.
-2. b12x series: does 0.35 still need it for DSv4/Hy4, or did upstream absorb it?
-   Needs a code diff before we carry it.
-3. transformers: lock 5.24.1 (tested) or move to latest within window? Lock first.
-4. Ernie on 0.35: the two known gaps remain; port is plugin work, not packaging.
+Not carried: GLM-4.7, Qwen3.5/3.6, Nemotron, Step, DiffusionGemma, Inkling-1, and
+other model-specific mods — those models are out of scope.
