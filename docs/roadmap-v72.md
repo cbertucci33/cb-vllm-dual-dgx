@@ -19,7 +19,7 @@ or an upstream fix exists, the newer one is chosen and the risk stated.
 | Qwen 3.8 Flash Next | implemented under `qwen4_exp`; recipe `Qwen3.8-Flash-Next.yaml`, eval configs under `tests/evals/qwen4_exp` | core |
 | Qwen 4 | `vllm/models/qwen4_exp` | core |
 | Hy4 Flash | `vllm/models/hy_v4_flash` (+ DFly, engram, mrope) | core |
-| Ernie 5.5 Flash | recipe `ERNIE-5.5-Flash.yaml`; `ernie45_moe`, `ernie_mtp` | core (verify exact 5.5 arch mapping at load) |
+| Ernie 5.5 Flash | **plugin only**: Baidu `vLLM-ERNIE` (0.1.0) via `vllm.general_plugins`. Core has only Ernie4_5 (`Ernie4_5_MoeForCausalLM`, `ErnieMTPModel`) | **plugin** |
 | Inkling 2 Mini / Small | `vllm/models/inkling2` + recipes | core |
 | DeepSeek v4 Flash | `vllm/models/deepseek_v4` | core |
 | DeepSeek v4.1 Flash | `vllm/models/deepseek_v41` (engram, mhc, dspark, specialized decode) | core |
@@ -43,7 +43,9 @@ Additionally, every model below is only servable in our checkpoints through the
 | torchvision | 0.29.2 | core | v0.35 pin (eugr still ships 0.29.0) | Matches torch | minor |
 | torchaudio | 2.11.1 | core | v0.35 pin (eugr 2.11.0) | Matches torch | minor |
 | triton | 3.8.0 (torch-bundled) | core | Torch pin; no independent newer in either source | Kernels | Must match torch |
-| FlashInfer | source main, pinned commit | core (build) | v0.35 pins 0.7.6.post1 (no sm121); eugr builds source for 12.1a — only path to sm121 | Attention/MLA kernels | API drift vs vLLM pin; build fragility |
+| FlashInfer | source `flashinfer-ai/flashinfer` @ `main`, commit pinned by us at build | core (build) | eugr does not pin a version for regular builds (`FLASHINFER_REF=main`, source build for 12.1a); v0.35's wheel pin 0.7.6.post1 has no sm121 | Attention/MLA kernels | moving target: pin the commit in the Dockerfile so builds reproduce |
+| B12X | *not adopted for v72* — it is a vLLM fork (`local-inference-lab/vllm` @ `dev/karmic-kraken`, flashinfer `local-inference-lab/flashinfer` @ `9873d7a3`, torch 2.13.0), shipped as `eugr/spark-vllm-b12x:latest` | fork, not core | we build on upstream 0.35 | — | adopting b12x means replacing upstream vLLM with a fork and dropping to torch 2.13 |
+| vLLM-ERNIE | 0.1.0 (`main`), `dependencies=["vllm==0.32.0"]` | plugin | only Ernie 5.5 implementation; hard-pins vLLM 0.32.0 | core must stay upstream | cannot run on 0.35 until Baidu bumps the pin |
 | CUDA | 13.0.2 devel ubuntu24.04 | core | Same in vLLM wheel matrix and eugr | Build env | large image |
 | NCCL | sm121 gencode + system-lib redirect | core | eugr; upstream fix for Spark multi-node hangs | Fabric TP | silent hang if lost |
 | transformers | newest < 5.26 (5.25.x) | core | v0.35 window >=5.16.1,<5.26; choose newest allowed, not v71's 5.24.1 | Model configs/tokenizers | Newest-untested; can pin back if a model regresses |
