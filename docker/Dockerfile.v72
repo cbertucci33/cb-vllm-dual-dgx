@@ -1,0 +1,98 @@
+# v72 build - base upstream vLLM 0.35.0 + our library pins + ported eugr patches
+FROM nvidia/cuda:13.0.2-devel-ubuntu24.04 AS build
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 python3.12-venv python3.12-dev python3-pip git curl ca-certificates \
+    build-essential cmake ninja-build pkg-config protobuf-compiler libprotobuf-dev \
+    libdw-dev libnuma-dev && rm -rf /var/lib/apt/lists/*
+
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh && \
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+ENV PATH=/root/.local/bin:/root/.cargo/bin:$PATH
+ENV RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
+
+RUN uv venv --python /usr/bin/python3.12 /opt/venv
+ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH
+
+# our torch pin
+RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
+    uv pip install --python /opt/venv/bin/python \
+    torch==2.14.0 torchvision==0.29.1 torchaudio==2.11.0 \
+    --index-url https://download.pytorch.org/whl/cu130
+
+WORKDIR /w
+# vllm-build is a clean clone of the v72-prs branch; never build from a live working tree
+COPY vllm-build /w/vllm
+
+# vLLM 0.35 dependency set
+RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
+    cd /w/vllm && uv pip install --python /opt/venv/bin/python -r requirements/cuda.txt
+
+# FlashInfer 0.7.6.post1 from source for SM121a (replaces the wheel from the line above)
+RUN git clone --recursive https://github.com/flashinfer-ai/flashinfer.git /w/flashinfer && \
+    cd /w/flashinfer && git checkout --detach v0.7.6.post1
+ENV TORCH_CUDA_ARCH_LIST=12.1a
+ENV FLASHINFER_CUDA_ARCH_LIST=12.1a
+ENV UV_PYTHON_DOWNLOADS=never
+# FlashInfer's build backend otherwise spawns a nested uv install, which deadlocks on the
+# uv cache lock. Pre-provision its build deps and tell the hook not to install.
+ENV FLASHINFER_BUILD_NO_PIP=1
+RUN uv pip install --python /opt/venv/bin/python --no-deps "nvidia-nccl-cu13>=2.30.7" && \
+    uv pip install --python /opt/venv/bin/python \
+        "nvidia-cuda-nvcc<13.4,>=13.2" "nvidia-cuda-tileiras<13.4,>=13.2" \
+        "nvidia-nvvm<13.4,>=13.2" "nvidia-nvjitlink<14,>=13.3" "nvidia-cuda-crt<13.4,>=13.2"
+RUN cd /w/flashinfer && \
+    sed -i -e 's/license = "Apache-2.0"/license = { text = "Apache-2.0" }/' -e '/license-files/d' pyproject.toml && \
+    uv pip install --python /opt/venv/bin/python filelock packaging requests tqdm && \
+    uv pip install --python /opt/venv/bin/python --no-build-isolation --reinstall -v .
+
+# flashinfer-cubin is a py3-none-any data wheel; building it from source hangs in its
+# backend. Pull the published 0.7.6.post1 wheel instead; kernels are JIT'd at runtime.
+RUN uv pip install --python /opt/venv/bin/python --no-deps \
+    --extra-index-url https://flashinfer.ai/whl/ "flashinfer-cubin==0.7.6.post1"
+
+# vLLM build deps (requirements/build/cuda.txt minus its torch pin, which would replace our cu130 wheel)
+RUN uv pip install --python /opt/venv/bin/python \
+    "cmake>=3.26.1" ninja "packaging>=24.2" "setuptools>=78.1.1,<81.0.0" \
+    "setuptools-scm>=8" "setuptools-rust>=1.9.0" wheel "jinja2>=3.1.6" regex build \
+    "protobuf>=5.29.6"
+
+# vLLM from our patched 0.35 tree
+RUN cd /w/vllm && VLLM_TARGET_DEVICE=cuda VLLM_USE_PRECOMPILED=0 \
+    uv pip install --python /opt/venv/bin/python --no-build-isolation --reinstall-package vllm -v .
+
+# smoke: imports, arch, b12x presence
+RUN /opt/venv/bin/python - <<'PY'
+import torch, vllm, flashinfer, importlib.util
+print("torch", torch.__version__)
+print("vllm", vllm.__version__)
+print("flashinfer", flashinfer.__version__)
+print("b12x package:", importlib.util.find_spec("b12x") is not None)
+print("b12x experimental:", importlib.util.find_spec("flashinfer.experimental.b12x") is not None)
+PY
+
+# shrink: drop the wheel cache and build trees (uv cache alone was 29G)
+RUN rm -rf /root/.cache/uv /root/.cache/pip /w/flashinfer /w/vllm /tmp/* && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+
+# ---- final stage: venv only, so the wheel cache and build trees never ship ----
+FROM nvidia/cuda:13.0.2-devel-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 python3.12-venv git curl ca-certificates libnuma1 libdw1 libelf1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /opt/venv /opt/venv
+ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH
+
+RUN python - <<'PY'
+import torch, vllm, flashinfer, importlib.util
+print("torch", torch.__version__)
+print("vllm", vllm.__version__)
+print("flashinfer", flashinfer.__version__)
+print("b12x package:", importlib.util.find_spec("b12x") is not None)
+print("b12x experimental:", importlib.util.find_spec("flashinfer.experimental.b12x") is not None)
+PY
