@@ -671,6 +671,55 @@ def _patch_exl3_config() -> None:
     Exl3Config._glm5next_fused_coverage = True  # type: ignore[attr-defined]
 
 
+def _patch_exl3_physical_k_tuple() -> None:
+    """Keep the fused-MoE K tuple in sync with the physical trellis K.
+
+    vllm_exl3.physical_k_compat updates layer._exl3_k to the loaded trellis K
+    for a physically uniform layer, but leaves layer._exl3_k_tuple at the
+    config bits. The uniform fused dispatch prefers _exl3_k_tuple, so K3/K5
+    layers are launched with K=4 and read the wrong trellis width (OOB read on
+    K3, shifted decode on K5). Correct it at the fused apply seam.
+    """
+    try:
+        from vllm_exl3 import exl3 as exl3_mod
+    except Exception:
+        return
+    orig = getattr(exl3_mod, "apply_exl3_fused_moe", None)
+    if orig is None or getattr(orig, "_glm5next_physical_k_tuple_fixed", False):
+        return
+
+    import functools
+
+    @functools.wraps(orig)
+    def wrapped(x2d, ids, weights, layer, inners, expert_map, limit=None):
+        if not getattr(layer, "_exl3_mixed_k", False):
+            phys = getattr(layer, "_exl3_physical_fused_k", None)
+            if phys is None:
+                vals = set()
+                for pack in inners or ():
+                    for name in ("gate", "up", "down"):
+                        lin = pack.get(name)
+                        if lin is None:
+                            continue
+                        try:
+                            k = getattr(lin, "K", None)
+                            if k is None:
+                                k = int(lin.trellis.shape[-1]) // 16
+                            vals.add(int(k))
+                        except Exception:
+                            continue
+                if len(vals) == 1:
+                    phys = next(iter(vals))
+            if phys is not None:
+                pk = int(phys)
+                layer._exl3_k = pk
+                layer._exl3_k_tuple = (pk, pk, pk)
+        return orig(x2d, ids, weights, layer, inners, expert_map, limit)
+
+    wrapped._glm5next_physical_k_tuple_fixed = True  # type: ignore[attr-defined]
+    exl3_mod.apply_exl3_fused_moe = wrapped
+
+
 def _patch_fused_conv1d_loader(kda_module) -> None:
     """Split a fused q|k|v conv1d checkpoint tensor for TP.
 
@@ -791,6 +840,7 @@ def patch_attention_module(kda_module) -> None:
     _patch_fused_conv1d_loader(kda_module)
     _patch_exl3_config()
     _instrument_exl3_linear()
+    _patch_exl3_physical_k_tuple()
     _patch_vision()
     _patch_mtp()
     _APPLIED = True
