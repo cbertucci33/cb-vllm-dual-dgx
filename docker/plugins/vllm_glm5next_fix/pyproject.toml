@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-glm5next-fix"
+version = "0.1.0"
+description = "GLM 5.9 (glm5next) KDA projection split for EXL3 checkpoints on vLLM"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = ["vllm==0.35.1.dev10+g7c180cc04"]
+
+[project.entry-points."vllm.general_plugins"]
+glm5next_fix = "vllm_glm5next_fix:register"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["vllm_glm5next_fix*"]
