@@ -26,6 +26,7 @@ on vllm-cb:v72 (vLLM 0.35.1.dev, node-1/node-2, TP2).
 
 - exl3_moe arg/ABI failures: wrong exllamav3 build (upstream 1.7.4). Pin fork e43b074.
 - Fused conv1d TP layout: the pack stores one `self_attn.conv1d.weight` with rows `q_full | k_full | v_full`; vLLM's fused-load fallback TP-slices the whole tensor contiguously, corrupting q/k/v channels at TP2. GLM plugin `_patch_fused_conv1d_loader` splits per q/k/v then TP-slices.
+- EP prescan offset on TP-only runs: `Exl3MoEMethod.create_weights` sets `layer.starting_expert_offset = ep.rank * num_experts` even when `use_ep` is false (all experts replicated, TP splits intermediate). Rank 1 then looks for experts 288..575 and misses the whole checkpoint, forcing staging fallback (slow load). Plugin `_patch_exl3_prescan_offset` pins offset 0 when `use_ep` is false.
 - Mixed physical K vs config bits: `vllm_exl3.physical_k_compat` updates `layer._exl3_k` to the physical trellis K for uniform layers but leaves `layer._exl3_k_tuple` at config bits; fused MoE dispatch prefers the tuple, so K3/K5 layers ran with K=4 (gibberish + OOB on K3). GLM plugin `_patch_exl3_physical_k_tuple` syncs the tuple from the physical K at the fused apply seam.
 - Illegal memory access in exl3_moe / coop_autotune on sm_121: fork fixes carry the ticket-scheduler closure; upstream builds lack them.
 - KPOOL tail OOB: already fixed in vLLM 0.35 (positions passed in mamba_hybrid.py; in-place slot mapping).

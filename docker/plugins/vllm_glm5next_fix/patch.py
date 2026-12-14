@@ -720,6 +720,38 @@ def _patch_exl3_physical_k_tuple() -> None:
     exl3_mod.apply_exl3_fused_moe = wrapped
 
 
+def _patch_exl3_prescan_offset() -> None:
+    """Keep non-EP replicated experts at offset 0 for the trellis shape prescan.
+
+    vllm_exl3 sets layer.starting_expert_offset from the EP group rank even when
+    the layer is not expert-parallel (use_ep False; every rank owns all
+    experts, TP splits the intermediate dim). Rank 1 then prescans experts
+    288..575, misses every real tensor, and falls back to staging all expert
+    trellises instead of the arena fast path. Pin 0 when use_ep is false; EP
+    layers keep the original rank*num_experts computation.
+    """
+    try:
+        from vllm_exl3 import exl3 as exl3_mod
+    except Exception:
+        return
+    cls = getattr(exl3_mod, "Exl3MoEMethod", None)
+    if cls is None or getattr(cls.create_weights, "_glm5next_prescan_offset_fixed", False):
+        return
+
+    import functools
+
+    orig = cls.create_weights
+
+    @functools.wraps(orig)
+    def create_weights(self, layer, *args, **kwargs):
+        if not getattr(layer, "use_ep", False):
+            layer.starting_expert_offset = 0
+        return orig(self, layer, *args, **kwargs)
+
+    create_weights._glm5next_prescan_offset_fixed = True  # type: ignore[attr-defined]
+    cls.create_weights = create_weights  # type: ignore[method-assign]
+
+
 def _patch_fused_conv1d_loader(kda_module) -> None:
     """Split a fused q|k|v conv1d checkpoint tensor for TP.
 
@@ -841,6 +873,7 @@ def patch_attention_module(kda_module) -> None:
     _patch_exl3_config()
     _instrument_exl3_linear()
     _patch_exl3_physical_k_tuple()
+    _patch_exl3_prescan_offset()
     _patch_vision()
     _patch_mtp()
     _APPLIED = True
