@@ -671,6 +671,56 @@ def _patch_exl3_config() -> None:
     Exl3Config._glm5next_fused_coverage = True  # type: ignore[attr-defined]
 
 
+def _patch_fused_conv1d_loader(kda_module) -> None:
+    """Split a fused q|k|v conv1d checkpoint tensor for TP.
+
+    The GLM-Steam pack stores one fused `self_attn.conv1d.weight` with rows
+    ordered q_full | k_full | v_full. vLLM's fused-load fallback TP-slices the
+    whole tensor contiguously, which puts q/k/v weights into the wrong local
+    channels at TP>1. Split each projection section by TP instead, matching the
+    [q_local, k_local, v_local] parameter layout the KDA kernel reads.
+    """
+    orig = getattr(kda_module, "_make_fused_conv1d_weight_loader", None)
+    if orig is None or getattr(orig, "_glm5next_fused_conv_fixed", False):
+        return
+
+    import functools
+
+    @functools.wraps(orig)
+    def make_loader(dims, tp_size, tp_rank):
+        base = orig(dims, tp_size, tp_rank)
+
+        def weight_loader(param, loaded_weight, loaded_shard_id=None):
+            if loaded_shard_id is None:
+                lw = loaded_weight
+                if lw.dim() == 2:
+                    lw = lw.unsqueeze(1)
+                total = sum(dims)
+                local_total = sum(d // tp_size for d in dims)
+                if (
+                    tp_size > 1
+                    and lw.shape[0] == total
+                    and param.shape[0] == local_total
+                ):
+                    src_start = 0
+                    dst_start = 0
+                    for d in dims:
+                        local_d = d // tp_size
+                        src = src_start + tp_rank * local_d
+                        param.data[dst_start : dst_start + local_d].copy_(
+                            lw[src : src + local_d]
+                        )
+                        src_start += d
+                        dst_start += local_d
+                    return None
+            return base(param, loaded_weight, loaded_shard_id)
+
+        return weight_loader
+
+    make_loader._glm5next_fused_conv_fixed = True  # type: ignore[attr-defined]
+    kda_module._make_fused_conv1d_weight_loader = make_loader
+
+
 def patch_attention_module(kda_module) -> None:
     global _APPLIED
     if _APPLIED:
@@ -738,6 +788,7 @@ def patch_attention_module(kda_module) -> None:
             return super().__new__(cls)
 
     kda_module._Glm5NextMergedColumnParallelLinear = _LayoutGate
+    _patch_fused_conv1d_loader(kda_module)
     _patch_exl3_config()
     _instrument_exl3_linear()
     _patch_vision()

@@ -9,9 +9,10 @@ on vllm-cb:v72 (vLLM 0.35.1.dev, node-1/node-2, TP2).
 | vllm-exl3 plugin | upstream main `053c634` (0.5.0 dev line) | unmodified upstream; file in `docker/plugins/vllm_exl3/exl3.py` must stay identical to that commit |
 | exllamav3 extension | **vcruz305/exllamav3 fork @ `e43b074096a206a651f18107ee5eb025eb40beb2` (v1.6.1.post1, 2026-10-23)** | Aligns with vllm-exl3 main 053c634 (2026-10-24): uniform `exl3_moe` arity 35, `exl3_moe_mixedk` arity 37 with k_max + expert_order, and the clamped SwiGLU-OAI (act 3) batched instantiation. NOT turboderp upstream (1.7.x ABI changed; 1.4.9 lacks fork fixes). NOT 329e051 (v1.5.0: missing k_max/expert_order and act3 instantiations). NOT fork commits after 2026-11-21 / master 1.6.7.post1 (act_limit2 added -> arity 36/38, incompatible with plugin 0.5.0). aarch64 patch applied and verified. |
 | exllamav3 wheel | `exllamav3-1.6.1.post1-cp312-cp312-linux_aarch64.whl` sha256 `899edee548a8ac70413c0fcd0d2c5cb7b174f3b88019a40cc95a4d8a68a64744` | built in vllm-cb:v72 with `python3 -m pip wheel . --no-deps --no-build-isolation` |
+| vllm_exl3_c (plugin native ext) | rebuilt from vllm-exl3 `053c634` with exllamav3 **e43 headers** installed | `setup.py` compiles `csrc/*.cu` against `exllamav3/exllamav3_ext` headers at build time; must match the runtime e43 package, not the stock 1.7.4 wheel |
 | torch | 2.14.0+cu130 | image |
 | GLM plugin | `docker/plugins/vllm_glm5next_fix/` (this repo) | GLM-Steam load fixes: dense shard split, ledger coverage, vision/MTP EXL3 coverage, ReplicatedLinear TP1 |
-| checkpoint | `models/GLM-Steam-vllm-fused` (fused repack of GLM-Steam-320B-A18B-v2-4.10bpw-h6-sc-exl3) | K4 experts, dense K5 handled by plugin, vision EXL3 6-bit |
+| checkpoint | `models/GLM-Steam-vllm-fused` (fused repack of GLM-Steam-320B-A18B-v2-4.10bpw-h6-sc-exl3) | experts K3/K4/K5 mul1 by layer (uniform within layer), dense attention/shared/MLP K8 mul1, vision + lm_head K6 mul1 |
 
 ## Serving flags (GLM-Steam)
 
@@ -23,7 +24,8 @@ on vllm-cb:v72 (vLLM 0.35.1.dev, node-1/node-2, TP2).
 
 ## Known answers
 
-- exl3_moe arg/ABI failures: wrong exllamav3 build (upstream 1.7.4). Pin fork 329e051.
+- exl3_moe arg/ABI failures: wrong exllamav3 build (upstream 1.7.4). Pin fork e43b074.
+- Fused conv1d TP layout: the pack stores one `self_attn.conv1d.weight` with rows `q_full | k_full | v_full`; vLLM's fused-load fallback TP-slices the whole tensor contiguously, corrupting q/k/v channels at TP2. GLM plugin `_patch_fused_conv1d_loader` splits per q/k/v then TP-slices.
 - Illegal memory access in exl3_moe / coop_autotune on sm_121: fork fixes carry the ticket-scheduler closure; upstream builds lack them.
 - KPOOL tail OOB: already fixed in vLLM 0.35 (positions passed in mamba_hybrid.py; in-place slot mapping).
 - Specialized decode: inactive for EXL3/TP2 (requires block-FP8, TP4).
