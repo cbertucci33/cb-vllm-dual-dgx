@@ -2276,46 +2276,6 @@ def _exl3_moe_temp_rows(temps) -> int:
     return int(TEMP_ROWS_FUSED)
 
 
-_COOP_ACT_LIMIT2_ABI = None
-
-
-def _call_moe_coop(ext, args):
-    """Call exl3_moe_coop across ext layouts.
-
-    exllamav3 1.7.x adds act_limit2 (0.0 = disabled for non-SOFTCAP experts)
-    between act_limit and gated; earlier wheels have no such parameter.
-    """
-    global _COOP_ACT_LIMIT2_ABI
-    if _COOP_ACT_LIMIT2_ABI is False:
-        return ext.exl3_moe_coop(*args)
-    if _COOP_ACT_LIMIT2_ABI is True:
-        return ext.exl3_moe_coop(*args[:25], 0.0, *args[25:])
-    try:
-        out = ext.exl3_moe_coop(*args)
-        _COOP_ACT_LIMIT2_ABI = False
-        return out
-    except TypeError:
-        _COOP_ACT_LIMIT2_ABI = True
-        return ext.exl3_moe_coop(*args[:25], 0.0, *args[25:])
-
-
-def _exl3_moe_new_abi(fn) -> bool:
-    """exllamav3 1.7.x fork layout: (act_limit, act_limit2, num_active, ...).
-
-    That binding puts act_limit2 before num_active and ends with an optional
-    order tensor instead of the fork's expert_lo/expert_hi pair, so its arity
-    collides with EXL3_MOE_ARITY_151 while the call layout differs.
-    """
-    doc = getattr(fn, "__doc__", None) or ""
-    import re as _re
-
-    m30 = _re.search(r"\barg30:\s*([^,\n]+)", doc)
-    m36 = _re.search(r"\barg36:\s*([^,\n]+)", doc)
-    if not m30 or not m36:
-        return False
-    return ("SupportsInt" in m30.group(1) or "int" in m30.group(1)) and "Tensor" in m36.group(1)
-
-
 def _exl3_moe_tail(fn, temp_rows: int, n_exp: int, k_max: int | None = None,
                    expert_order=None) -> tuple:
     """Trailing arguments exllamav3 1.5.0 added to exl3_moe, or () for older bindings.
@@ -2338,9 +2298,6 @@ def _exl3_moe_tail(fn, temp_rows: int, n_exp: int, k_max: int | None = None,
             return (None, None, 1, int(temp_rows), 16, int(k_max), expert_order)
         if arity is not None and arity >= EXL3_MOE_ARITY_KMAX:
             return (None, None, 1, int(temp_rows), 16, int(k_max))
-    if _exl3_moe_new_abi(fn):
-        # 1.7.x fork: output_scratch, fused_base, count_lo, count_hi, m_tile, order
-        return (None, None, 1, int(temp_rows), 16, expert_order)
     if arity is not None and arity >= EXL3_MOE_ARITY_151:
         # expert_lo/expert_hi default to "every expert": the kernel-side filter is
         # a no-op until a caller narrows it (the packed K-group dispatch does).
@@ -3300,20 +3257,17 @@ def apply_exl3_fused_moe(
             moe_act = getattr(layer, "_exl3_moe_act", None)
             if moe_act is None:
                 moe_act = resolve_moe_act(layer)
-            _call_moe_coop(
-                exllamav3_ext,
-                (
-                    xh, sel_c, rw_c, 0, int(n_exp), hidden,
-                    ptrs["gate_trellis"], ptrs["gate_suh"], ptrs["gate_svh"],
-                    ptrs["up_trellis"], ptrs["up_suh"], ptrs["up_svh"],
-                    ptrs["down_trellis"], ptrs["down_suh"], ptrs["down_svh"],
-                    None, None, None,
-                    kg, ku, kd, mcg, mul1, moe_act,
-                    float(limit) if (limit is not None and limit > 0) else 0.0,
-                    True,
-                    had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out,
-                    None, None,
-                ),
+            exllamav3_ext.exl3_moe_coop(
+                xh, sel_c, rw_c, 0, int(n_exp), hidden,
+                ptrs["gate_trellis"], ptrs["gate_suh"], ptrs["gate_svh"],
+                ptrs["up_trellis"], ptrs["up_suh"], ptrs["up_svh"],
+                ptrs["down_trellis"], ptrs["down_suh"], ptrs["down_svh"],
+                None, None, None,
+                kg, ku, kd, mcg, mul1, moe_act,
+                float(limit) if (limit is not None and limit > 0) else 0.0,
+                True,
+                had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out,
+                None, None,
             )
             layer._exl3_last_apply = "coop"
             return out
@@ -3619,11 +3573,7 @@ def apply_exl3_fused_moe(
         tail = _exl3_moe_tail(fn, _exl3_moe_temp_rows(temps), n_exp)
         if tail and n_active_host is None:
             n_active_host = -1
-        if _exl3_moe_new_abi(fn):
-            # (... act_limit, act_limit2, num_active, *tail); act_limit2 only
-            # affects the SOFTCAP activation, unused by SwiGLU/GELU experts.
-            fn(*args, 0.0, -1 if n_active_host is None else n_active_host, *tail)
-        elif n_active_host is not None:
+        if n_active_host is not None:
             fn(*args, n_active_host, *tail)
         else:
             fn(*args)
