@@ -7,7 +7,7 @@ from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from itertools import groupby, product
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 import torch.nn as nn
@@ -100,16 +100,7 @@ def make_cudagraph_stats(
     )
 
 
-class CreateForwardFn(Protocol):
-    """Factory that prepares inputs (OUTSIDE the graph) and returns a
-    forward_fn. Called with warmup=True for the warmup pass and warmup=False
-    for the captured pass."""
-
-    def __call__(
-        self,
-        desc: BatchExecutionDescriptor,
-        warmup: bool,
-    ) -> Callable[[CUDAGraphMode], None]: ...
+CreateForwardFn = Callable[[BatchExecutionDescriptor], Callable[[CUDAGraphMode], None]]
 
 
 def _is_compatible(
@@ -448,6 +439,10 @@ class CudaGraphManager:
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
+    def _warmup_for_capture(self, forward_fn: Callable[[CUDAGraphMode], None]) -> None:
+        """Run the prepared forward eagerly before capturing this descriptor."""
+        forward_fn(CUDAGraphMode.NONE)
+
     def _capture_stream(self, desc: BatchExecutionDescriptor) -> torch.cuda.Stream:
         """Capture on the stream used by the microbatch threads."""
         if desc.num_ubatches > 1:
@@ -467,9 +462,8 @@ class CudaGraphManager:
         Args:
             create_forward_fn: Factory that prepares inputs (OUTSIDE graph) and
                 returns a forward_fn. For FULL and breakable PIECEWISE modes,
-                it is invoked once with warmup=True and again with warmup=False
-                because attention backends may mutate or lazily initialize
-                metadata during warmup.
+                it is called again after warmup to prepare fresh attention
+                metadata for capture.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
 
@@ -499,10 +493,8 @@ class CudaGraphManager:
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
                 for desc in descs:
                     # Prepare inputs and get forward function
-                    forward_fn = create_forward_fn(desc, warmup=True)
-
-                    # Warmup
-                    forward_fn(CUDAGraphMode.NONE)
+                    forward_fn = create_forward_fn(desc)
+                    self._warmup_for_capture(forward_fn)
 
                     # Capture
                     logger.debug(
@@ -517,7 +509,7 @@ class CudaGraphManager:
                         forward_fn(CUDAGraphMode.PIECEWISE)
                     else:
                         # Capture with fresh attention state.
-                        forward_fn = create_forward_fn(desc, warmup=False)
+                        forward_fn = create_forward_fn(desc)
                         if desc.cg_mode == CUDAGraphMode.PIECEWISE:
                             forward_fn(CUDAGraphMode.PIECEWISE)
                             continue
@@ -660,21 +652,10 @@ class ModelCudaGraphManager(CudaGraphManager):
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
         )
-        self.model_state: ModelState
-        self.variant_graphs: dict[
-            Hashable, dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph]
-        ] = {}
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
         self.intermediate_tensors: IntermediateTensors | None = None
-
-    def init_breakable_cg_runner(
-        self, model: nn.Module, key_fn: Callable[..., Hashable] | None = None
-    ) -> None:
-        super().init_breakable_cg_runner(
-            model, key_fn or (lambda *_, **__: self.model_state.cudagraph_variant)
-        )
 
     def capture(
         self,
@@ -691,7 +672,6 @@ class ModelCudaGraphManager(CudaGraphManager):
         progress_bar_desc: str = "Capturing CUDA graphs",
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
-        self.model_state = model_state
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
         if self.use_breakable_cg:
             self.init_breakable_cg_runner(model)
@@ -757,7 +737,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     self.intermediate_tensors[k][:num_tokens] = v
 
         def create_forward_fn(
-            desc: BatchExecutionDescriptor, warmup: bool
+            desc: BatchExecutionDescriptor,
         ) -> Callable[[CUDAGraphMode], None]:
             num_tokens = desc.num_tokens
             num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
@@ -880,22 +860,12 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             return forward_fn
 
-        for variant in model_state.cudagraph_variants():
-            model_state.cudagraph_variant = variant
-            self.graphs = self.variant_graphs.setdefault(variant, {})
-            super().capture(create_forward_fn, progress_bar_desc)
-
-    def release_graphs(self) -> None:
-        super().release_graphs()
-        for graphs in self.variant_graphs.values():
-            graphs.clear()
-        self.variant_graphs.clear()
+        super().capture(create_forward_fn, progress_bar_desc)
 
     def run_fullgraph(
         self, desc: BatchExecutionDescriptor
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         """Replay a captured FULL cudagraph and return hidden states."""
-        self.graphs = self.variant_graphs[self.model_state.cudagraph_variant]
         super().run_fullgraph(desc)
         if not self.is_last_pp_rank:
             assert self.intermediate_tensors is not None
@@ -1118,7 +1088,6 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             # they share the global pool at runtime, so the overlap is not
             # double-counted.
             num_full_graphs = len(manager._capture_descs.get(CUDAGraphMode.FULL, []))
-            num_full_graphs *= len(runner.model_state.cudagraph_variants())
             full_estimate = _extrapolate_full_graph_memory(mem_samples, num_full_graphs)
             return max(measured - sum(mem_samples) + full_estimate, 0)
         finally:

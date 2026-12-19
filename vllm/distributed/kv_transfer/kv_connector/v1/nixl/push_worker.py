@@ -99,6 +99,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         engine_id: str,
         kv_cache_config: "KVCacheConfig",
     ):
+        if vllm_config.cache_config.kv_cache_host_pinned:
+            # Pushes write into the decoder's recycled blocks zero-copy too: only
+            # the pull mode has been validated with a host-pinned KV cache.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with the NIXL push mode yet."
+            )
         super().__init__(vllm_config, engine_id, kv_cache_config)
 
         # Heartbeat handshakes to a PP-sharded producer must be notif-only,
@@ -220,6 +226,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def start_load_kv(self, metadata: NixlConnectorMetadata):
         """Pre-process metadata; defer NIXL ops to the writer thread."""
         if self.pcp_rank > 0 and not self.pcp_dcp_sharded:
+            self._step_housekeeping()
             return
 
         # D-side: track reqs waiting for P to push.
@@ -277,6 +284,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             for req_id, block_ids in metadata.push_finished_blocks.items():
                 self._finished_blocks_inbox.put((req_id, block_ids))
             self._push_writer_wake.set()
+
+        self._step_housekeeping()
 
     # --- Writer thread ------------------------------------------------- #
 

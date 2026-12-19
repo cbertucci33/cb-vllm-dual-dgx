@@ -110,7 +110,6 @@ from vllm.utils.mem_utils import (
     MemorySnapshot,
     format_gib,
     memory_profiling,
-    trim_host_heap,
 )
 from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
 from vllm.utils.vmm_driver import vmm_unavailable_reason
@@ -250,8 +249,7 @@ class Worker(WorkerBase):
         distributed_init_method: str,
         is_driver_worker: bool = False,
     ):
-        if not HAS_TRITON and not current_platform.uses_standalone_cpu_model_runner():
-            raise ValueError("vLLM's model runner requires Triton.")
+        self._validate_triton()
 
         super().__init__(
             vllm_config=vllm_config,
@@ -302,6 +300,11 @@ class Worker(WorkerBase):
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
+
+    def _validate_triton(self) -> None:
+        """Validate Triton availability for the runner used by this worker."""
+        if not HAS_TRITON and not current_platform.uses_standalone_cpu_model_runner():
+            raise ValueError("vLLM's model runner requires Triton.")
 
     def _validate_profiler_config(self) -> None:
         validate_worker_profiler_config(self.profiler_config)
@@ -449,6 +452,11 @@ class Worker(WorkerBase):
         zero_weights(self.model_runner.get_model())
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
+        if tag == "kv_cache" and self.vllm_config.cache_config.kv_cache_host_pinned:
+            self._check_host_pinned_kv_cache()
+            # The KV cache is registered host memory, outside any pool.
+            return nullcontext()
+
         if (
             current_platform.is_cuda_alike()
             and not self.vllm_config.model_config.enable_cumem_allocator
@@ -465,6 +473,45 @@ class Worker(WorkerBase):
             return nullcontext()
 
         return get_mem_allocator_instance().use_memory_pool(tag=tag)
+
+    def _check_host_pinned_kv_cache(self) -> None:
+        """See CacheConfig.kv_cache_host_pinned. Integrated (unified-memory)
+        GPUs only: on every other part the GPU has its own memory, and the KV
+        cache belongs there."""
+        if not (
+            current_platform.is_cuda()
+            and current_platform.is_integrated_gpu(self.local_rank)
+        ):
+            raise ValueError(
+                "kv_cache_host_pinned is only supported on integrated "
+                "(unified-memory) GPUs such as GB10 / DGX Spark or Thor, whose "
+                "device memory the NIC cannot register for RDMA."
+            )
+        if self.vllm_config.model_config.enable_sleep_mode:
+            # The host mapping cannot be released while keeping the virtual
+            # address that the KV views and captured CUDA graphs point to.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with enable_sleep_mode."
+            )
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        if kv_transfer_config is None or kv_transfer_config.kv_connector is None:
+            # It only speeds up KV transfers; without them decode just pays the
+            # cost of host memory (7-10% TPOT at long contexts on GB10).
+            raise ValueError(
+                "kv_cache_host_pinned only speeds up KV transfers and needs a KV "
+                "connector (kv_transfer_config)."
+            )
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.kv_buffer_device == "cpu"
+        ):
+            # The KV cache is already in host memory: a host staging buffer
+            # would only add a copy, and the deferred block release needs CUDA.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with kv_buffer_device='cpu'."
+            )
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            raise ValueError("kv_cache_host_pinned is not supported with HiSparse.")
 
     @contextmanager
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
@@ -659,9 +706,6 @@ class Worker(WorkerBase):
             self._external_weight_charges.track(),
         ):
             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
-
-        if envs.VLLM_TRIM_HOST_HEAP_AFTER_LOAD:
-            trim_host_heap()
 
         if self._external_weight_charges.fallback_bytes:
             self.requested_memory = self._resolve_requested_memory()
@@ -1349,6 +1393,11 @@ class Worker(WorkerBase):
 
             trigger_inductor_lazy_init(self.device)
 
+        if current_platform.is_rocm():
+            from vllm._aiter_ops import rocm_aiter_ops
+
+            rocm_aiter_ops.log_untuned_gemm_shapes()
+
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
@@ -1656,6 +1705,12 @@ class Worker(WorkerBase):
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()
         return None
+
+    def next_kv_transfer_poll_time(self) -> float | None:
+        return self.model_runner.kv_connector.next_poll_time()
+
+    def poll_kv_transfers(self) -> None:
+        self.model_runner.kv_connector.poll()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()

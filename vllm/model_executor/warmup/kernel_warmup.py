@@ -355,6 +355,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
         rocm_segmented_attn_autotune_warmup(worker)
         _rocm_aiter_gemm_warmup(worker)
+        if worker.vllm_config.model_config.hf_text_config.model_type == (
+            "muse_spark_text"
+        ):
+            from vllm.models.muse_spark.amd import ulysses_sp
+
+            ulysses_sp.warmup(worker)
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
@@ -455,19 +461,6 @@ def _flashinfer_autotune_token_counts(runner: "GPUModelRunner") -> tuple[int, ..
     max_tokens = runner.scheduler_config.max_num_batched_tokens
     # Tune the widest bucket set first so bounded passes reuse its configs.
     token_counts = [max_tokens]
-    linear_backend = runner.vllm_config.kernel_config.linear_backend
-    if linear_backend == "nvfp4_dynamic":
-        config = runner.vllm_config.kernel_config
-        cutoff = max(
-            config.nvfp4_dynamic_max_tokens,
-            config.nvfp4_dynamic_silu_max_tokens or 0,
-        )
-        capture_sizes = runner.vllm_config.compilation_config.cudagraph_capture_sizes
-        token_counts.extend(
-            m for m in capture_sizes or () if 0 < m <= min(cutoff, max_tokens)
-        )
-        if cutoff:
-            token_counts.append(min(cutoff, max_tokens))
     token_counts.extend(_flashinfer_deferred_moe_token_counts(runner))
     return tuple(dict.fromkeys(token_counts))
 
@@ -566,23 +559,13 @@ def _run_flashinfer_autotune_dummy_runs(
         # Round M up to match serving-time bucket selection for non-bucket M.
         # See https://github.com/flashinfer-ai/flashinfer/issues/5450
         with fi_utils.autotune(tuning_buckets=tuning_buckets, round_up=True):
-            dummy_outputs = runner._dummy_run(
+            runner._dummy_run(
                 num_tokens=num_tokens,
                 skip_eplb=True,
                 is_profile=True,
                 randomize_inputs=True,
                 **dummy_run_kwargs,
             )
-            if runner.vllm_config.kernel_config.linear_backend == "nvfp4_dynamic":
-                _, sample_hidden_states = dummy_outputs
-                if sample_hidden_states is not None:
-                    logits_buckets = fi_utils.flashinfer_get_hybrid_num_tokens_buckets(
-                        sample_hidden_states.shape[0]
-                    )
-                    with fi_utils.autotune(tuning_buckets=logits_buckets):
-                        runner.get_model().compute_logits(
-                            torch.rand_like(sample_hidden_states)
-                        )
             autotune_indexer_wq_b(runner.get_model(), max_tuning_tokens)
 
 
