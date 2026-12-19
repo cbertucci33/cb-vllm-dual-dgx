@@ -19,7 +19,7 @@ instead of embedding feature-specific logic directly.
 import functools
 import gc
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -130,6 +130,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
+from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
@@ -854,9 +855,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # to its own attention support.
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
-        allocate_fn = None
+        allocate_fn: Callable[[int], torch.Tensor] | None = None
         if self.extensible_kv_cache is not None:
             allocate_fn = self.extensible_kv_cache.allocate
+        elif self.cache_config.kv_cache_host_pinned:
+            allocate_fn = alloc_registered_host_tensor
 
         # Capture warmup providers that depend on allocated KV-cache strides.
         with self.jit_warmup_registry.activate():
@@ -1454,21 +1457,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_draft_tokens_np = np.fromiter(
                 num_drafts_iter, dtype=np.int32, count=num_reqs
             )
-            confidence_stop = getattr(self.speculator, "confidence_stop", None)
-            if (
-                confidence_stop is not None
-                and not scheduler_output.has_structured_output_requests
-            ):
-                # Verify only the last round's drafts; the scheduler rolls back
-                # the trimmed placeholders like rejected tokens.
-                num_verifiable = np.minimum(
-                    num_draft_tokens_np,
-                    confidence_stop.num_verifiable_drafts(idx_mapping_np),
-                )
-                num_scheduled_tokens -= num_draft_tokens_np - num_verifiable
-                num_draft_tokens_np = num_verifiable
-                num_toks = int(num_scheduled_tokens.sum())
-                max_query_len = int(num_scheduled_tokens.max())
             if self.adaptive_verification is not None:
                 num_toks = self.adaptive_verification.get_num_tokens(
                     num_tokens_per_req, draft_tokens
@@ -1922,7 +1910,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if batch_req_state is not None:
             num_toks = batch_req_state.num_tokens
-            max_query_len = int(batch_req_state.num_scheduled_tokens.max())
             if not batch_req_state.decode_graph_eligible:
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
@@ -2400,6 +2387,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
+            take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
@@ -2508,15 +2496,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_drafted = (draft_tokens != -1).sum(dim=-1)
         num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
-        confidence_stop = getattr(self.speculator, "confidence_stop", None)
-        if confidence_stop is not None:
-            # An early stop leaves stale tokens in unused draft-buffer slots.
-            # Count this round's proposals independently of verification trims.
-            num_proposed = torch.as_tensor(
-                confidence_stop.num_verifiable_drafts(input_batch.idx_mapping_np),
-                device=num_drafted.device,
-            )
-            num_drafted = torch.minimum(num_drafted, num_proposed)
         num_verified = torch.minimum(num_in_forward, num_drafted)
         return num_drafted, num_verified
 

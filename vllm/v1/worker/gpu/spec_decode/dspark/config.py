@@ -175,7 +175,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
                     "use 'fp8_per_channel'"
                 )
 
-        if spec.draft_lm_head_quantization is not None:
+        if spec.draft_lm_head_quantization not in (None, "none"):
             # Other drafters may read lm_head.weight directly. The ROCm Muse
             # Spark drafter builds its own vocabulary heads quantized instead.
             supported = {"DSparkDraftModel", "DSparkV41DraftModel"}

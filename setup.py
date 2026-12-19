@@ -1631,7 +1631,6 @@ package_data = {
     "vllm": [
         "py.typed",
         "libs/*.so*",
-        "model_executor/layers/draft_vocab_lists/*.json",
         "model_executor/layers/fused_moe/configs/*.json",
         # Tuned kernel configs must be explicit: the setuptools-scm git
         # file-finder is inactive when building from a .git-less tree
@@ -1640,7 +1639,6 @@ package_data = {
         "model_executor/layers/mamba/ops/configs/selective_state_update/*.json",
         "kernels/helion/configs/*/*.json",
         "model_executor/layers/quantization/utils/configs/*.json",
-        "v1/worker/gpu/spec_decode/draft_vocab_lists/*.json",
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
@@ -1729,7 +1727,7 @@ setup(
     install_requires=get_requirements(),
     extras_require={
         # AMD Zen CPU optimizations via zentorch
-        "zen": ["zentorch==2.14.0.2"],
+        "zen": ["zentorch==2.14.0.3"],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],
         "tensorizer": ["tensorizer==2.12.1"],
         "fastsafetensors": ["fastsafetensors >= 0.3.3"],

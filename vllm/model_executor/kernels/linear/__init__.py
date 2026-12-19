@@ -112,8 +112,9 @@ from vllm.model_executor.kernels.linear.mxfp8 import (
     Mxfp8LinearKernel,
     Mxfp8LinearLayerConfig,
 )
-from vllm.model_executor.kernels.linear.mxfp8.aiter_flydsl import (
+from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
+    AiterTritonMxfp8LinearKernel,
 )
 from vllm.model_executor.kernels.linear.mxfp8.b12x import (
     B12xMxfp8LinearKernel,
@@ -385,6 +386,8 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         AiterPerTokenFp8ScaledMMLinearKernel,
         AiterPreshuffledPerTokenFp8ScaledMMLinearKernel,
         AiterTritonPerTensorFp8ScaledMMLinearKernel,
+        AiterFlyDSLMxfp8LinearKernel,
+        AiterTritonMxfp8LinearKernel,
         AiterMxfp4LinearKernel,
     },
     "machete": {
@@ -603,11 +606,9 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
         TorchMxFp8LinearKernel,
     ],
     PlatformEnum.ROCM: [
-        # AITER's FlyDSL GEMM; can_implement() claims only the (N, K) shapes
-        # AITER has tuned, the rest fall through to the next kernel. Kept out
-        # of the "aiter" --linear-backend set, which would leave those shapes
-        # without a kernel.
+        # AITER FlyDSL, then AITER Triton: each claims only its tuned (N, K).
         AiterFlyDSLMxfp8LinearKernel,
+        AiterTritonMxfp8LinearKernel,
         # Native CDNA4 (gfx950) MX linear; is_supported() gates to gfx95x and
         # falls through to BF16 emulation (hipBLASLt) elsewhere / on regression.
         RocmDotScaledMxfp8LinearKernel,
@@ -1195,7 +1196,10 @@ def init_mxfp4_linear_kernel(
     platform = current_platform._enum
     possible = list(_POSSIBLE_MXFP4_KERNELS.get(platform, []))
 
-    if envs.VLLM_BATCH_INVARIANT and platform is PlatformEnum.CUDA:
+    if envs.VLLM_BATCH_INVARIANT and platform in (
+        PlatformEnum.CUDA,
+        PlatformEnum.ROCM,
+    ):
         possible = [k for k in possible if k.supports_batch_invariance()]
 
     # Apply --linear-backend filtering when set.
@@ -1367,8 +1371,9 @@ def init_nvfp4_linear_kernel(
     elif linear_backend == "auto" and use_a16:
         _cc = current_platform.get_device_capability()
         compute_capability = _cc.to_int() if _cc is not None else None
-        # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103,
-        # Humming then Marlin where Humming is preferred, and Marlin elsewhere.
+        # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103, Humming
+        # on SM121, Humming then Marlin where Humming is preferred, and Marlin
+        # elsewhere.
         cutedsl_ok, _ = FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported(
             compute_capability
         )
@@ -1376,19 +1381,17 @@ def init_nvfp4_linear_kernel(
             cutedsl_ok
             and FlashInferCuteDslNvFp4W4A16LinearKernel.can_implement(config)[0]
         )
+        humming_ok = (
+            compute_capability == 121
+            and HummingNvFp4LinearKernel.is_supported(compute_capability)[0]
+            and HummingNvFp4LinearKernel.can_implement(config)[0]
+        )
         if compute_capability in (100, 103) and cutedsl_ok:
             force_kernel = FlashInferCuteDslNvFp4W4A16LinearKernel
+        elif humming_ok:
+            force_kernel = HummingNvFp4LinearKernel
         elif not prefers_humming(compute_capability):
             force_kernel = MarlinNvFp4LinearKernel
-
-    if linear_backend == "nvfp4_dynamic":
-        from .nvfp4.dynamic import DynamicNvFp4LinearKernel
-
-        if use_a16:
-            raise ValueError("Dynamic NVFP4 requires a calibrated W4A4 checkpoint")
-        if envs.VLLM_BATCH_INVARIANT:
-            raise ValueError("Dynamic NVFP4 does not support VLLM_BATCH_INVARIANT")
-        force_kernel = DynamicNvFp4LinearKernel
 
     if force_kernel is not None:
         if use_a16 and force_kernel not in a16_kernels:

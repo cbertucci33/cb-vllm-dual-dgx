@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
@@ -223,8 +223,40 @@ class _RemoteStage:
     xfer_side_handles: dict[int, int] = field(default_factory=dict)
 
 
+class DeferredBlockRelease:
+    """Report requests only after the GPU work queued when they were handed in
+    has completed: an event recorded on the current stream, polled with
+    Event.query() so nothing blocks.
+
+    With a host-pinned KV cache, a receive that queues post-processing kernels
+    (block-size or heterogeneous-attention conversion) is reported done only once
+    they finish: the report can free an aborted request's blocks, and a zero-copy
+    pull could otherwise land in them while the kernels still run. Blocks of
+    finished requests need no guard here: the scheduler frees them only after the
+    output of their last step (see KVConnectorBase_V1.has_unordered_loads)."""
+
+    def __init__(self) -> None:
+        self._pending: list[tuple[ReqId, torch.cuda.Event]] = []
+
+    def on_step(self, finished: Collection[ReqId]) -> None:
+        if not finished:
+            return
+        event = torch.cuda.Event()
+        event.record()
+        self._pending.extend((req_id, event) for req_id in finished)
+
+    def ready(self) -> set[ReqId]:
+        done = {req_id for req_id, event in self._pending if event.query()}
+        if done:
+            self._pending = [p for p in self._pending if p[0] not in done]
+        return done
+
+
 class NixlBaseConnectorWorker:
     """Base implementation of Worker side methods shared by pull and push."""
+
+    # Created in __init__ with a host-pinned KV cache (see DeferredBlockRelease).
+    deferred_recv_report: DeferredBlockRelease | None = None
 
     # Transfer mode included in the NIXL compatibility hash so that a push
     # (WRITE) connector and a pull (READ) connector never handshake together.
@@ -1035,7 +1067,22 @@ class NixlBaseConnectorWorker:
                 f"{self.device_type} with {self.kv_buffer_device} kv_buffer "
                 "is not supported."
             )
+        if (
+            vllm_config.cache_config.kv_cache_host_pinned
+            and self.kv_buffer_device == "cuda"
+        ):
+            # CUDA tensors backed by host-pinned memory: register them as DRAM
+            # so UCX takes the plain ibv_reg_mr path, no GDR and no staging.
+            nixl_memory_type = "DRAM"
         self.nixl_memory_type = nixl_memory_type
+        # Receives that queue post-processing kernels are reported once those
+        # finish: the report can free an aborted request's blocks.
+        self.deferred_recv_report = (
+            DeferredBlockRelease()
+            if vllm_config.cache_config.kv_cache_host_pinned
+            and self.kv_buffer_device == "cuda"
+            else None
+        )
 
         # Note: host xfer buffer ops when use_host_buffer is True
         self.copy_blocks: CopyBlocksOp | None = None
@@ -1112,6 +1159,9 @@ class NixlBaseConnectorWorker:
         # Replicated-KV PCP ranks > 0 never transfer; requests they are asked
         # to send are reported finished immediately (see get_finished).
         self._replicated_pcp_done_sending: set[ReqId] = set()
+        # Requests whose send lease expired, reaped once per step in
+        # start_load_kv() and reported by the next get_transfer_results().
+        self._expired_send_reqs: set[ReqId] = set()
         # Set of requests that have been part of a batch, regardless of status.
         self._reqs_to_process: set[ReqId] = set()
 
@@ -3519,6 +3569,8 @@ class NixlBaseConnectorWorker:
 
         done_sending.update(self._replicated_pcp_done_sending)
         self._replicated_pcp_done_sending.clear()
+        done_sending.update(self._expired_send_reqs)
+        self._expired_send_reqs.clear()
 
         # Process receive failures reported by background threads. Each
         # producer already recorded a specific metric (handshake or
@@ -3560,6 +3612,7 @@ class NixlBaseConnectorWorker:
         block_ids_for_blocksize_post_process = defaultdict(list)
         block_ids_for_heterogeneous_attn_post_process = list[list[int]]()
         direct_device_recving = set[str]()
+        post_processed = set[str]()
         for req_id in done_recving:
             # clean up metadata for completed requests
             meta = self._recving_metadata.pop(req_id, None)
@@ -3619,11 +3672,13 @@ class NixlBaseConnectorWorker:
                     block_ids_for_blocksize_post_process[block_size_ratio].append(
                         (g, local_group, covered_sub_blocks)
                     )
+                    post_processed.add(req_id)
             # post processing for heterogeneous attention
             if self.enable_heterogeneous_attn_post_process:
                 block_ids_for_heterogeneous_attn_post_process.append(
                     meta.local_physical_block_ids[0]
                 )
+                post_processed.add(req_id)
         for (
             block_size_ratio,
             block_ids_list,
@@ -3642,10 +3697,12 @@ class NixlBaseConnectorWorker:
 
         self._sync_device_after_direct_recv(direct_device_recving)
 
-        # Handle timeout to avoid stranding blocks on remote.
-        self._reap_expired_send_leases(done_sending)
+        if self.deferred_recv_report is not None:
+            self.deferred_recv_report.on_step(post_processed)
+            done_recving = (
+                done_recving - post_processed
+            ) | self.deferred_recv_report.ready()
 
-        self._cleanup_remote_engines()
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,
@@ -3675,6 +3732,13 @@ class NixlBaseConnectorWorker:
     def _get_lease_lapsed_recvs(self, done_recving: set[ReqId]) -> set[ReqId]:
         """Completed receives whose remote lease may have lapsed mid-read."""
         return set()
+
+    def _step_housekeeping(self) -> None:
+        """Per-step work kept out of get_transfer_results(), which may be
+        polled between steps. Called at the end of start_load_kv()."""
+        # Reap expired leases, so as not to strand blocks on remote.
+        self._reap_expired_send_leases(self._expired_send_reqs)
+        self._cleanup_remote_engines()
 
     def _reap_expired_send_leases(self, done_sending: set[str]) -> None:
         """Reclaim expired send-side KV leases into `done_sending`.

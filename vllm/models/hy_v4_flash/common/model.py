@@ -24,19 +24,8 @@ from .engram import FlashEngram, FlashNgramHashState, loads_dummy_weights
 
 _EXPERT_WEIGHT = re.compile(
     r"(.*)\.experts\.(?:(\d+)\.)?(gate_proj|up_proj|down_proj|gate_up_proj)"
-    r"(\.weight(?:_packed|_scale(?:_inv|_2)?)?|\.input_scale|_scale(?:_inv)?)?"
+    r"(\.weight(?:_packed|_scale(?:_inv)?)?|_scale(?:_inv)?)?"
 )
-
-
-_EXL3_EXPERT_WEIGHT = re.compile(
-    r"(.*\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)"
-    r"\.(trellis|suh|svh|su|sv|mcg|mul1)"
-)
-_EXL3_PROJECTIONS = {
-    "gate_proj": ("w13", "w1"),
-    "up_proj": ("w13", "w3"),
-    "down_proj": ("w2", "w2"),
-}
 
 
 class HYV4FlashModelMixin(nn.Module):
@@ -85,16 +74,6 @@ class HYV4FlashModelMixin(nn.Module):
             weight_name: (param_name, expert_id, shard)
             for param_name, weight_name, expert_id, shard in self.get_expert_mapping()
         }
-        # EXL3 routed-expert components hang off the MoE layer as
-        # w13_/w2_ parameters. Index them by layer so the expert records
-        # below resolve without assuming how the MoE module is nested.
-        exl3_lookup: dict[tuple[str, str], Any] = {}
-        for param_name, param in parameters.items():
-            if getattr(param, "exl3_tensors", None) is None:
-                continue
-            head, _, component = param_name.rpartition(".")
-            if head.startswith("layers."):
-                exl3_lookup[(head.split(".")[1], component)] = param
         loaded: set[str] = set()
         for name, value in HYV4_WEIGHTS_MAPPER.apply(weights):
             if is_pp_missing_parameter(name, self):
@@ -114,30 +93,6 @@ class HYV4FlashModelMixin(nn.Module):
                     local_name, part = filled
                     target = f"layers.{layer}.engram_layer.{local_name}"
                     self._record_part(target, part)
-                    loaded.add(target)
-                continue
-            exl3 = _EXL3_EXPERT_WEIGHT.fullmatch(name)
-            if exl3 is not None:
-                prefix, expert_id, projection, leaf = exl3.groups()
-                group, shard = _EXL3_PROJECTIONS[projection]
-                layer_id = prefix.split(".")[1]
-                parameter = exl3_lookup.get((layer_id, f"{group}_{leaf}"))
-                target = f"{prefix}.{group}_{leaf}"
-                if parameter is None:
-                    raise ValueError(
-                        f"Unknown Flash EXL3 expert weight: {name} "
-                        f"(layer {layer_id}, {group}_{leaf} missing)"
-                    )
-                success = parameter.weight_loader(
-                    parameter,
-                    value,
-                    name,
-                    shard_id=shard,
-                    expert_id=int(expert_id),
-                    return_success=True,
-                )
-                if success:
-                    self._record_part(target, (int(expert_id), shard))
                     loaded.add(target)
                 continue
             expert = _EXPERT_WEIGHT.fullmatch(name)
@@ -161,23 +116,12 @@ class HYV4FlashModelMixin(nn.Module):
                     if not 0 <= index < self.config.num_experts:
                         raise ValueError(f"Expert index out of range: {name}")
                     tensor = value[index] if expert_id is None else value
-                    # A per-tensor NVFP4 scale is a scalar: one projection takes it all
-                    pieces = (
-                        (tensor,)
-                        if len(projections) == 1
-                        else tensor.chunk(len(projections), dim=-2)
-                    )
+                    pieces = tensor.chunk(len(projections), dim=-2)
                     for projection, piece in zip(projections, pieces):
                         param_name, mapped_expert, shard = expert_mapping[
                             f"experts.{index}.{projection}."
                         ]
-                        # ModelOpt NVFP4: weight_scale_2 and input_scale per expert
-                        leaf = (
-                            "input_scale"
-                            if suffix == ".input_scale"
-                            else f"weight{suffix}"
-                        )
-                        target = f"{prefix}.{param_name}{leaf}"
+                        target = f"{prefix}.{param_name}weight{suffix}"
                         if target not in parameters:
                             raise ValueError(f"Unknown Flash expert weight: {name}")
                         parameter = parameters[target]
@@ -227,7 +171,7 @@ class HYV4FlashModelMixin(nn.Module):
             module_name, _, leaf = name.rpartition(".")
             module = self.get_submodule(module_name)
             expected: set[Any]
-            if leaf.startswith(("w13_", "w2_")):
+            if leaf.startswith(("w13_weight", "w2_weight")):
                 expert_map = module.expert_map_manager.expert_map
                 local_ids = (
                     range(self.config.num_experts)
@@ -241,10 +185,7 @@ class HYV4FlashModelMixin(nn.Module):
             else:
                 # Engram stacks one checkpoint tensor per parameter row.
                 expected = set(range(getattr(module, leaf).shape[0]))
-            # NVFP4 per-tensor scales (input_scale, weight_scale_2) also load for
-            # experts another expert-parallel rank owns.
-            per_tensor = leaf.endswith(("_input_scale", "_weight_scale_2"))
-            if not (expected <= parts if per_tensor else parts == expected):
+            if parts != expected:
                 raise ValueError(f"Incomplete Flash checkpoint shards: {name}")
 
 

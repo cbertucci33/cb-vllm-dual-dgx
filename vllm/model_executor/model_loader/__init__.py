@@ -28,9 +28,6 @@ from vllm.model_executor.model_loader.utils import (
     get_model_cls,
 )
 from vllm.model_executor.model_loader.weight_cache.ipc_loader import IpcModelLoader
-from vllm.model_executor.model_loader.weight_cache.weight_seed.loader import (
-    PeerModelLoader,
-)
 
 logger = init_logger(__name__)
 
@@ -38,7 +35,6 @@ logger = init_logger(__name__)
 # if a new load format is added here
 LoadFormats = Literal[
     "auto",
-    "b12x",
     "hf",
     "dummy",
     "fastsafetensors",
@@ -47,7 +43,6 @@ LoadFormats = Literal[
     "mistral",
     "modelexpress",
     "npcache",
-    "peer_cache",
     "pt",
     "runai_streamer",
     "runai_streamer_sharded",
@@ -65,7 +60,6 @@ _LOAD_FORMAT_TO_MODEL_LOADER: dict[str, type[BaseModelLoader]] = {
     "mistral": DefaultModelLoader,
     "modelexpress": ModelExpressModelLoader,
     "npcache": DefaultModelLoader,
-    "peer_cache": PeerModelLoader,
     "pt": DefaultModelLoader,
     "runai_streamer": RunaiModelStreamerLoader,
     "runai_streamer_sharded": ShardedStateLoader,
@@ -132,10 +126,6 @@ def register_model_loader(load_format: str):
 def get_model_loader_cls(load_config: LoadConfig) -> type[BaseModelLoader]:
     """Get the model loader class for the load format."""
     load_format = load_config.load_format
-    if load_format == "b12x" and load_format not in _LOAD_FORMAT_TO_MODEL_LOADER:
-        from vllm.model_executor.model_loader.b12x_loader import B12xModelLoader
-
-        _LOAD_FORMAT_TO_MODEL_LOADER[load_format] = B12xModelLoader
     if load_format not in _LOAD_FORMAT_TO_MODEL_LOADER:
         raise ValueError(f"Load format `{load_format}` is not supported")
     return _LOAD_FORMAT_TO_MODEL_LOADER[load_format]
@@ -175,7 +165,6 @@ __all__ = [
     "DefaultModelLoader",
     "DummyModelLoader",
     "IpcModelLoader",
-    "PeerModelLoader",
     "RunaiModelStreamerLoader",
     "ShardedStateLoader",
     "TensorizerLoader",

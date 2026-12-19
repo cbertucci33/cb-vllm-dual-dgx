@@ -534,6 +534,9 @@ class EngineArgs:
     data_parallel_size_local: int | None = None
     data_parallel_address: str | None = None
     data_parallel_rpc_port: int | None = None
+    data_parallel_coordinator_startup_timeout_seconds: int = (
+        ParallelConfig.data_parallel_coordinator_startup_timeout_seconds
+    )
     data_parallel_hybrid_lb: bool = False
     data_parallel_external_lb: bool = False
     data_parallel_multi_port_external_lb: bool = False
@@ -548,9 +551,6 @@ class EngineArgs:
     linear_backend: LinearBackend = KernelConfig.linear_backend
     sparse_indexer_topk_backend: SparseIndexerTopkBackend = (
         KernelConfig.sparse_indexer_topk_backend
-    )
-    unquantized_linear_backend: LinearBackend = (
-        KernelConfig.unquantized_linear_backend
     )
     all2all_backend: All2AllBackend = ParallelConfig.all2all_backend
     enable_elastic_ep: bool = ParallelConfig.enable_elastic_ep
@@ -593,6 +593,7 @@ class EngineArgs:
     gpu_memory_utilization: float | None = CacheConfig.gpu_memory_utilization
     kv_cache_memory_bytes: int | None = CacheConfig.kv_cache_memory_bytes
     enable_extensible_kv_cache: bool | None = CacheConfig.enable_extensible_kv_cache
+    kv_cache_host_pinned: bool = CacheConfig.kv_cache_host_pinned
     max_num_batched_tokens: int | None = None
     max_num_scheduled_tokens: int | None = None
     long_prefill_token_threshold: int = SchedulerConfig.long_prefill_token_threshold
@@ -682,6 +683,7 @@ class EngineArgs:
     enable_lora: bool = False
     max_loras: int = LoRAConfig.max_loras
     max_lora_rank: MaxLoRARanks = LoRAConfig.max_lora_rank
+    max_expert_lora_rank: int | None = get_field(LoRAConfig, "max_expert_lora_rank")
     default_mm_loras: dict[str, str] | None = LoRAConfig.default_mm_loras
     fully_sharded_loras: bool = LoRAConfig.fully_sharded_loras
     lora_split_k_reduction: Literal["atomic", "kernel"] = LoRAConfig.split_k_reduction
@@ -1282,6 +1284,10 @@ class EngineArgs:
             "must use the same port.",
         )
         parallel_group.add_argument(
+            "--data-parallel-coordinator-startup-timeout-seconds",
+            **parallel_kwargs["data_parallel_coordinator_startup_timeout_seconds"],
+        )
+        parallel_group.add_argument(
             "--data-parallel-backend",
             "-dpb",
             type=str,
@@ -1405,6 +1411,9 @@ class EngineArgs:
         cache_group.add_argument(
             "--enable-extensible-kv-cache",
             **cache_kwargs["enable_extensible_kv_cache"],
+        )
+        cache_group.add_argument(
+            "--kv-cache-host-pinned", **cache_kwargs["kv_cache_host_pinned"]
         )
         cache_group.add_argument("--kv-cache-dtype", **cache_kwargs["cache_dtype"])
         cache_group.add_argument(
@@ -1621,6 +1630,9 @@ class EngineArgs:
         )
         lora_group.add_argument("--max-loras", **lora_kwargs["max_loras"])
         lora_group.add_argument("--max-lora-rank", **lora_kwargs["max_lora_rank"])
+        lora_group.add_argument(
+            "--max-expert-lora-rank", **lora_kwargs["max_expert_lora_rank"]
+        )
         lora_group.add_argument(
             "--lora-split-k-reduction", **lora_kwargs["split_k_reduction"]
         )
@@ -1881,15 +1893,6 @@ class EngineArgs:
         sparse_indexer_topk_kwargs["type"] = lambda s: s.lower().replace("-", "_")
         kernel_group.add_argument(
             "--sparse-indexer-topk-backend", **sparse_indexer_topk_kwargs
-        )
-        unquantized_linear_backend_kwargs = kernel_kwargs[
-            "unquantized_linear_backend"
-        ]
-        unquantized_linear_backend_kwargs["type"] = lambda s: s.lower().replace(
-            "-", "_"
-        )
-        kernel_group.add_argument(
-            "--unquantized-linear-backend", **unquantized_linear_backend_kwargs
         )
 
         # vLLM arguments
@@ -2346,6 +2349,7 @@ class EngineArgs:
             gpu_memory_utilization=self.gpu_memory_utilization,
             kv_cache_memory_bytes=self.kv_cache_memory_bytes,
             enable_extensible_kv_cache=self.enable_extensible_kv_cache,  # type: ignore[arg-type]
+            kv_cache_host_pinned=self.kv_cache_host_pinned,
             cache_dtype=resolved_cache_dtype,  # type: ignore[arg-type]
             is_attention_free=model_config.is_attention_free,
             num_gpu_blocks_override=self.num_gpu_blocks_override,
@@ -2620,6 +2624,9 @@ class EngineArgs:
             cpu_distributed_timeout_seconds=self.cpu_distributed_timeout_seconds,
             data_parallel_master_ip=data_parallel_address,
             data_parallel_rpc_port=data_parallel_rpc_port,
+            data_parallel_coordinator_startup_timeout_seconds=(
+                self.data_parallel_coordinator_startup_timeout_seconds
+            ),
             data_parallel_backend=self.data_parallel_backend,
             data_parallel_hybrid_lb=self.data_parallel_hybrid_lb,
             is_moe_model=model_config.is_moe,
@@ -2745,6 +2752,7 @@ class EngineArgs:
         lora_config = (
             LoRAConfig(
                 max_lora_rank=self.max_lora_rank,
+                max_expert_lora_rank=self.max_expert_lora_rank,
                 max_loras=self.max_loras,
                 default_mm_loras=self.default_mm_loras,
                 fully_sharded_loras=self.fully_sharded_loras,
@@ -2865,10 +2873,6 @@ class EngineArgs:
             kernel_config.linear_backend = self.linear_backend
         if self.sparse_indexer_topk_backend != "auto":
             kernel_config.sparse_indexer_topk_backend = self.sparse_indexer_topk_backend
-        if self.unquantized_linear_backend != "auto":
-            kernel_config.unquantized_linear_backend = (
-                self.unquantized_linear_backend
-            )
 
         # Transfer top-level ir_op_priority into KernelConfig.ir_op_priority
         for op_name, op_priority in asdict(self.ir_op_priority).items():

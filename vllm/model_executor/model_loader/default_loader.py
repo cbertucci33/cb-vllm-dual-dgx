@@ -13,7 +13,6 @@ import torch
 from torch import nn
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-import vllm.envs as envs
 from vllm.config import ModelConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
 from vllm.logger import init_logger
@@ -21,7 +20,6 @@ from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
-from vllm.model_executor.model_loader.csf_scales import decode_csf_scale_streams
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
@@ -45,7 +43,6 @@ from vllm.model_executor.model_loader.weight_utils import (
     resolve_mm_encoder_only_lm_prefixes,
     safetensors_weights_iterator,
 )
-from vllm.model_executor.weight_transfer import finish_weight_transfers
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import list_filtered_repo_files
 
@@ -128,7 +125,9 @@ class DefaultModelLoader(BaseModelLoader):
             )
         num_threads = extra_config.get("num_threads")
         if num_threads is not None and not (
-            isinstance(num_threads, int) and num_threads > 0
+            isinstance(num_threads, int)
+            and not isinstance(num_threads, bool)
+            and num_threads > 0
         ):
             raise ValueError(
                 f"num_threads must be a positive integer, got {num_threads!r}"
@@ -409,11 +408,7 @@ class DefaultModelLoader(BaseModelLoader):
         if self.counter_before_loading_weights == 0.0:
             self.counter_before_loading_weights = time.perf_counter()
         # Apply the prefix.
-        weights: Iterable[tuple[str, torch.Tensor]] = weights_iterator
-        if not envs.VLLM_CSF_RESIDENT:
-            # Backends without compressed-scale support read decoded scales.
-            weights = decode_csf_scale_streams(weights)
-        return ((source.prefix + name, tensor) for (name, tensor) in weights)
+        return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
     def get_all_weights(
         self,
@@ -572,7 +567,6 @@ class DefaultModelLoader(BaseModelLoader):
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
-        finish_weight_transfers()
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(
