@@ -57,6 +57,8 @@ include = ["vllm*"]
 # `vllm` is the only installed package; everything else is standalone scripts
 "!vllm/**" = ["INP"]
 "vllm/third_party/**" = ["ALL"]
+# Verbatim copies of third-party (eugr) build patch scripts.
+"docker/patches/eugr/**" = ["ALL"]
 "vllm/version.py" = ["F401"]
 # packages re-export their submodules
 "vllm/**/__init__.py" = ["F403"]

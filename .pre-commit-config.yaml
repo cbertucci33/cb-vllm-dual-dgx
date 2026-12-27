@@ -10,6 +10,8 @@ exclude: '(^|/)third_party/|(^|/)CLAUDE\.md$'
 repos:
 - repo: https://github.com/astral-sh/ruff-pre-commit
   rev: f368fb366ff7f2f808dd324b83a6d32267799e19  # frozen: v0.17.2
+  # Third-party eugr patch copies are kept verbatim.
+  exclude: ^docker/patches/eugr/
   hooks:
   - id: ruff-check
     args: [--output-format, github, --fix]

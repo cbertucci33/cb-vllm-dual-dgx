@@ -32,6 +32,9 @@ RUN --mount=type=cache,id=uv-cache,target=/root/.cache/uv \
 # FlashInfer 0.7.6.post1 from source for SM121a (replaces the wheel from the line above)
 RUN git clone --recursive https://github.com/flashinfer-ai/flashinfer.git /w/flashinfer && \
     cd /w/flashinfer && git checkout --detach v0.7.6.post1
+# Restore B12X loader include order in _storage.c (upstream 601cb127); no-op on fixed refs.
+COPY docker/patches/eugr/patch_flashinfer_b12x_loader_include_order.py /tmp/patch_flashinfer_b12x_loader_include_order.py
+RUN /opt/venv/bin/python /tmp/patch_flashinfer_b12x_loader_include_order.py /w/flashinfer
 ENV TORCH_CUDA_ARCH_LIST=12.1a
 ENV FLASHINFER_CUDA_ARCH_LIST=12.1a
 ENV UV_PYTHON_DOWNLOADS=never
