@@ -46,9 +46,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
     HasInnerState,
     IsHybrid,
     MixtureOfExperts,
+    SupportsEagle3,
     SupportsMambaPrefixCaching,
     SupportsPP,
 )
@@ -529,7 +531,7 @@ class Mistral5DecoderLayer(nn.Module):
 
 
 @support_torch_compile
-class Mistral5Model(nn.Module):
+class Mistral5Model(nn.Module, EagleModelMixin):
     """Mistral 5 decoder trunk with wide-residual streams and hybrid GDP/DSA blocks."""
 
     sp_residual: SPResidual | None = None
@@ -622,6 +624,22 @@ class Mistral5Model(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
+    def _maybe_record_aux(
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        after_layer: int,
+        residual_streams: torch.Tensor,
+    ) -> None:
+        """Record a DFlash/EAGLE3 tap after `after_layer` blocks.
+
+        The tap is the block readout of the wide residual streams, matching the
+        `block_readout` tap the drafter was trained against.
+        """
+        if after_layer in self.aux_hidden_state_layers:
+            aux_hidden_states.append(
+                self.wide_residual_readout.read(residual_streams)
+            )
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -657,11 +675,16 @@ class Mistral5Model(nn.Module):
             return gather(block_input[0][0])
 
         block_input = None
+        aux_hidden_states: list[torch.Tensor] = []
+        if self.aux_hidden_state_layers and 0 in self.aux_hidden_state_layers:
+            aux_hidden_states.append(hidden_states.clone())
         for idx in range(self.start_layer, self.end_layer):
             layer = self.layers[idx]
             residual_streams, block_input = layer(
                 positions, residual_streams, block_input
             )
+            if self.aux_hidden_state_layers:
+                self._maybe_record_aux(aux_hidden_states, idx + 1, residual_streams)
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors({"hidden_states": residual_streams})
@@ -669,8 +692,13 @@ class Mistral5Model(nn.Module):
         if block_input is not None:
             output = block_input[0][0]
             assert output is not None
-            return output
-        return self.wide_residual_readout.read_normed(residual_streams, self.norm)
+        else:
+            output = self.wide_residual_readout.read_normed(
+                residual_streams, self.norm
+            )
+        if aux_hidden_states:
+            return output, aux_hidden_states
+        return output
 
 
 class Mistral5HybridState(HasInnerState, IsHybrid, SupportsMambaPrefixCaching):
@@ -756,6 +784,7 @@ def prepare_mistral5_weights(
 class Mistral5ForCausalLM(
     nn.Module,
     Mistral5HybridState,
+    SupportsEagle3,
     SupportsPP,
     MixtureOfExperts,
 ):
@@ -872,6 +901,15 @@ class Mistral5ForCausalLM(
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.model._set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        layers = self.model.aux_hidden_state_layers
+        if layers:
+            return layers
+        return self.get_eagle3_default_aux_hidden_state_layers()
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -974,6 +1012,9 @@ class Mistral5ForConditionalGeneration(
                 vllm_config.model_config.hf_text_config.rms_norm_eps
             )
         self._sync_moe_metadata_from_language_model()
+
+    def get_language_model(self) -> Mistral5ForCausalLM:
+        return self.language_model
 
     def _sync_moe_metadata_from_language_model(self) -> None:
         lm = self.language_model

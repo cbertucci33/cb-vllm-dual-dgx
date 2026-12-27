@@ -680,6 +680,22 @@ def _install_draft_max_model_len_hook() -> None:
                 )
             return result
 
+        from pathlib import Path
+
+        target_config = spec.target_model_config
+        saved_config_format = target_config.config_format
+        switched_config_format = False
+        if (
+            saved_config_format == "mistral"
+            and isinstance(spec.model, (str, Path))
+            and Path(spec.model).is_dir()
+            and (Path(spec.model) / "config.json").is_file()
+            and not (Path(spec.model) / "params.json").is_file()
+        ):
+            # The target uses --config-format mistral; a HF-format draft
+            # draft checkpoint must load its own config.json instead.
+            target_config.config_format = "auto"
+            switched_config_format = True
         sc._resolve_checkpoint_config_class = resolve
         SpeculativeConfig._maybe_override_draft_max_model_len = staticmethod(
             helper
@@ -691,6 +707,8 @@ def _install_draft_max_model_len_hook() -> None:
             SpeculativeConfig._maybe_override_draft_max_model_len = staticmethod(
                 original_helper
             )
+            if switched_config_format:
+                target_config.config_format = saved_config_format
 
     configure._mistral5_wrapped = True
     speculator_cls.configure = classmethod(configure)

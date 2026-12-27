@@ -92,7 +92,7 @@ FROM nvidia/cuda:13.0.2-devel-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3.12 python3.12-venv git curl ca-certificates libnuma1 libdw1 libelf1 \
+    python3.12 python3.12-venv python3.12-dev git curl ca-certificates libnuma1 libdw1 libelf1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /opt/venv /opt/venv
