@@ -1,22 +1,23 @@
 # cb-vllm-dual-dgx
 
-A vLLM build for two-node DGX-class systems, based on vLLM 0.35.
+This is a custom fork of vLLM with a focus on stable and performant serving for single or dual-node Nvidia DGX Spark systems. We are continually adding support for models we use and updating to the latest version of vLLM as a base. We've updated our setup so each model added is a plugin to ensure we have minimal issues with clashing between formats.
+
+Please feel free to send issues, requests, or feedback as I appreciate any help I can get making this as solid as it can be.
 
 ## Validated
 
 Models:
-
-Dual Node
-- GLM 5 Next (GLM-Steam), EXL3 with vision and MTP
+- GLM 5.3 Flash
 - Ernie 5.5 Flash
+- Ling 3.2 Air
+- Hy4 Flash
 
 Quantization formats:
-
 - EXL3 quants
-- NVIDIA FP4 / MXFP4 quants
+- NVIDIA FP4 Local
+- Standard vLLM supported quants (MXFP4, NVFP4, FP8, etc.)
 
 Features:
-
 - Host-pinned KV cache option for integrated-memory GPUs
 - DGX Spark (GB10) kernel selection and large-GEMM splitting
 
