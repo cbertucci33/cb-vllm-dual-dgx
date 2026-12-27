@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-mistral5"
+version = "0.1.0"
+description = "Mistral 5 model support plugin for vLLM 0.35"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+
+[project.entry-points."vllm.general_plugins"]
+mistral5 = "vllm_mistral5:register"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["vllm_mistral5*"]
+
+[tool.setuptools.package-data]
+vllm_mistral5 = ["experts/flashinfer_cutedsl_configs/*.json"]
