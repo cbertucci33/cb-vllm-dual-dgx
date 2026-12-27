@@ -565,6 +565,70 @@ def _patch_modular_kernel_aliases() -> None:
         ]
 
 
+def _patch_marlin_mxfp4_prep() -> None:
+    """Repack non-gated MXFP4 experts by their actual weight shapes.
+
+    Mistral 5 routed experts are non-gated: w13 is (E, N, K//2), not
+    (E, 2N, K//2). The 0.35 helper assumes the gated layout, so install the
+    upstream shape-deriving version.
+    """
+    import torch
+
+    import vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 as mf
+
+    if getattr(mf.prepare_moe_mxfp4_layer_for_marlin, "_mistral5_fixed", False):
+        return
+
+    def prepare_moe_mxfp4_layer_for_marlin(
+        layer, w13, w2, w13_scale, w2_scale, w13_bias, w2_bias
+    ):
+        """Repack MXFP4 MoE weights and scales for Marlin (gated or not)."""
+        group_size = 32
+        e = w13.shape[0]
+        w13_n, w13_k = w13.shape[1], w13.shape[2] * 2
+        w2_n, w2_k = w2.shape[1], w2.shape[2] * 2
+        param_dtype = layer.params_dtype
+
+        assert w13.shape == (e, w13_n, w13_k // 2)
+        assert w2.shape == (e, w2_n, w2_k // 2)
+        w13 = mf._repack_marlin_experts(w13, w13_n, w13_k)
+        w2 = mf._repack_marlin_experts(w2, w2_n, w2_k)
+
+        def permute_scales(scales, size_n, size_k):
+            scales = scales.view(torch.float8_e8m0fnu).to(param_dtype)
+            outs = []
+            for i in range(e):
+                ms = mf.marlin_permute_scales(
+                    s=scales[i].T, size_k=size_k, size_n=size_n, group_size=group_size
+                )
+                outs.append(mf.mxfp4_marlin_process_scales(ms))
+            return torch.cat([x.unsqueeze(0) for x in outs], 0)
+
+        w13_scale = permute_scales(w13_scale, w13_n, w13_k)
+        w2_scale = permute_scales(w2_scale, w2_n, w2_k)
+
+        def permute_bias(bias):
+            if bias is None:
+                return None
+            bias = bias.to(param_dtype)
+            outs = [
+                mf.marlin_permute_bias(bias[i]).unsqueeze(0) for i in range(e)
+            ]
+            return torch.cat(outs, 0)
+
+        return (
+            w13,
+            w2,
+            w13_scale,
+            w2_scale,
+            permute_bias(w13_bias),
+            permute_bias(w2_bias),
+        )
+
+    prepare_moe_mxfp4_layer_for_marlin._mistral5_fixed = True
+    mf.prepare_moe_mxfp4_layer_for_marlin = prepare_moe_mxfp4_layer_for_marlin
+
+
 def apply() -> None:
     """Install all Mistral 5 MoE runtime hooks (idempotent)."""
     global _APPLIED
@@ -577,4 +641,5 @@ def apply() -> None:
     _patch_flashinfer_utils()
     _patch_humming_activation()
     _patch_mxfp4_oracle()
+    _patch_marlin_mxfp4_prep()
     _APPLIED = True

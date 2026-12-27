@@ -301,32 +301,15 @@ def _is_mistral5_params(config_dict: dict[str, Any]) -> bool:
 
 
 def _ensure_mistral5_config_class(mistral_mod: Any) -> type:
-    """Create Mistral5Config, bound to the core mistral configs module."""
+    """Return Mistral5Config and publish it on the core configs module."""
     existing = getattr(mistral_mod, "Mistral5Config", None)
     if existing is not None:
         return existing
 
-    from transformers import PreTrainedConfig
+    # The class lives in the plugin package (vllm_mistral5.config) so spawned
+    # workers can unpickle configs before general plugins are registered.
+    from vllm_mistral5.config import Mistral5Config
 
-    class Mistral5Config(PreTrainedConfig):
-        """PreTrainedConfig subclass for Mistral 5 with per-layer MoE lookup.
-
-        Mistral 5 interleaves dense, no-FFN, and MoE blocks across the trunk,
-        so `first_k_dense_replace` alone cannot identify which layers are MoE
-        for `ModelConfig.get_total_num_moe_layers` / EPLB accounting.
-        """
-
-        model_type = "mistral5"
-
-        def is_moe_layer(self, layer_idx: int) -> bool:
-            ffn_types = getattr(self, "ffn_layer_types", None)
-            if ffn_types is not None and 0 <= layer_idx < len(ffn_types):
-                return ffn_types[layer_idx] == "moe"
-            return False
-
-    # Attribute the class to the core module so configs pickle across workers.
-    Mistral5Config.__module__ = mistral_mod.__name__
-    Mistral5Config.__qualname__ = "Mistral5Config"
     mistral_mod.Mistral5Config = Mistral5Config
     return Mistral5Config
 
