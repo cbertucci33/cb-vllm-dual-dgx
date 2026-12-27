@@ -71,7 +71,8 @@ def apply_patches() -> None:
     _patch_quantization()
     _patch_ll_bf16_splitk()
 
-    from vllm_mistral5 import patches_moe, patches_vision
+    from vllm_mistral5 import patches_config, patches_moe, patches_vision
 
+    patches_config.apply()
     patches_moe.apply()
     patches_vision.apply()
