@@ -48,6 +48,20 @@ def _patch_quantization() -> None:
     q.get_quantization_config = get_quantization_config
 
 
+def _patch_ll_bf16_splitk() -> None:
+    """Install the fixed Cute-DSL split-K BF16 kernel (upstream sync fix)."""
+    try:
+        import vllm.model_executor.kernels.linear.cute_dsl._ll_bf16_splitk as core
+    except ImportError:
+        return
+    if getattr(core, "_mistral5_fixed", False):
+        return
+    from vllm_mistral5.vendor import ll_bf16_splitk as fixed
+
+    core.LLBf16SplitK = fixed.LLBf16SplitK
+    core._mistral5_fixed = True
+
+
 def apply_patches() -> None:
     global _APPLIED
     if _APPLIED:
@@ -55,3 +69,9 @@ def apply_patches() -> None:
     _APPLIED = True
     _patch_model_registry()
     _patch_quantization()
+    _patch_ll_bf16_splitk()
+
+    from vllm_mistral5 import patches_moe, patches_vision
+
+    patches_moe.apply()
+    patches_vision.apply()

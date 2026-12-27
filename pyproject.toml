@@ -62,6 +62,7 @@ include = ["vllm*"]
 # Vendored upstream Mistral 5 model code (imports rewritten to the plugin).
 "docker/plugins/vllm_mistral5/src/vllm_mistral5/models/**" = ["ALL"]
 "docker/plugins/vllm_mistral5/src/vllm_mistral5/experts/**" = ["ALL"]
+"docker/plugins/vllm_mistral5/src/vllm_mistral5/vendor/**" = ["ALL"]
 "vllm/version.py" = ["F401"]
 # packages re-export their submodules
 "vllm/**/__init__.py" = ["F403"]

@@ -65,12 +65,19 @@ RUN uv pip install --python /opt/venv/bin/python \
 RUN cd /w/vllm && VLLM_TARGET_DEVICE=cuda VLLM_USE_PRECOMPILED=0 \
     uv pip install --python /opt/venv/bin/python --no-build-isolation --reinstall-package vllm -v .
 
+# Mistral 5 model plugin (vllm.general_plugins entry point; core stays upstream)
+COPY docker/plugins/vllm_mistral5 /opt/plugins/vllm_mistral5
+RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps /opt/plugins/vllm_mistral5
+
 # smoke: imports, arch, b12x presence
 RUN /opt/venv/bin/python - <<'PY'
 import torch, vllm, flashinfer, importlib.util
 print("torch", torch.__version__)
 print("vllm", vllm.__version__)
 print("flashinfer", flashinfer.__version__)
+import vllm_mistral5
+from importlib.metadata import entry_points
+print("mistral5 plugin:", [ep.value for ep in entry_points(group="vllm.general_plugins") if "mistral5" in ep.value])
 print("b12x package:", importlib.util.find_spec("b12x") is not None)
 print("b12x experimental:", importlib.util.find_spec("flashinfer.experimental.b12x") is not None)
 PY
