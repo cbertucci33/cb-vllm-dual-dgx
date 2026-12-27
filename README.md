@@ -8,9 +8,11 @@ Please feel free to send issues, requests, or feedback as I appreciate any help 
 
 Models:
 - GLM 5.3 Flash
+- Qwen 3.8 Flash Next
 - Ernie 5.5 Flash
 - Ling 3.2 Air
 - Hy4 Flash
+- LFM 3 VL
 
 Quantization formats:
 - EXL3 quants
