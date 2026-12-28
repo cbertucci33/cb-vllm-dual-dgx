@@ -29,6 +29,7 @@ def _pack_text_to_mistral5(tc: dict[str, Any]) -> dict[str, Any]:
 
     cfg: dict[str, Any] = {
         "model_type": "mistral5",
+        "architectures": ["Mistral5ForCausalLM"],
         "hidden_size": int(tc["hidden_size"]),
         "intermediate_size": int(tc["intermediate_size"]),
         "num_attention_heads": int(tc["num_attention_heads"]),
@@ -132,6 +133,10 @@ def _pack_vision_config(vc: dict[str, Any]) -> Any:
 
 
 def _register_pack_config_class() -> Any:
+    cached = globals().get("Mistral5PackConfig")
+    if cached is not None:
+        return cached
+
     from transformers import PreTrainedConfig
 
     from vllm_mistral5.config import Mistral5Config
@@ -168,7 +173,15 @@ def _register_pack_config_class() -> Any:
 
     Mistral5PackConfig.__name__ = "Mistral5PackConfig"
     Mistral5PackConfig.__qualname__ = "Mistral5PackConfig"
+    globals()["Mistral5PackConfig"] = Mistral5PackConfig
     return Mistral5PackConfig
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve the dynamically built pack config class for pickle/spawn."""
+    if name == "Mistral5PackConfig":
+        return _register_pack_config_class()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _install_exl3_prefix_bridge() -> None:
