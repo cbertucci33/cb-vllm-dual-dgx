@@ -2305,6 +2305,36 @@ def _exl3_moe_arity(fn) -> int | None:
         return None
 
 
+def _exl3_moe_coop_has_limit2() -> bool:
+    try:
+        import exllamav3_ext
+    except Exception:
+        return False
+    doc = getattr(exllamav3_ext.exl3_moe_coop, "__doc__", None) or ""
+    match = re.search(r"\barg25:\s*([^,)]+)", doc)
+    return match is not None and "Float" in match.group(1)
+
+
+def _exl3_moe_has_limit2(fn) -> bool:
+    """True for bindings whose signature has act_limit2 after arg28."""
+    doc = getattr(fn, "__doc__", None) or ""
+    match = re.search(r"\barg29:\s*([^,)]+)", doc)
+    return match is not None and "Float" in match.group(1)
+
+
+def _exl3_moe_new_args(fn, args: tuple, n_active, temp_rows: int, n_exp: int) -> tuple:
+    """Final positional args for this binding's exl3_moe ABI."""
+    if _exl3_moe_has_limit2(fn):
+        na = -1 if n_active is None else n_active
+        return (*args, 0.0, na, None, None, 1, int(temp_rows), 16, None)
+    tail = _exl3_moe_tail(fn, temp_rows, n_exp)
+    if n_active is not None:
+        return (*args, n_active, *tail)
+    if tail:
+        return (*args, -1, *tail)
+    return tuple(args)
+
+
 def _exl3_moe_temp_rows(temps) -> int:
     """Row capacity of the fused temp buffers ([concurrency, rows, width]); the module
     default when a caller hands in placeholders instead of tensors."""
@@ -3307,8 +3337,10 @@ def apply_exl3_fused_moe(
                 ptrs["up_trellis"], ptrs["up_suh"], ptrs["up_svh"],
                 ptrs["down_trellis"], ptrs["down_suh"], ptrs["down_svh"],
                 None, None, None,
-                kg, ku, kd, mcg, mul1, moe_act,
+                kg, ku, kd, mcg, mul1,
+                5 if moe_act == MOE_ACT_CLAMPED_RELU2_NOGATE else moe_act,
                 float(limit) if (limit is not None and limit > 0) else 0.0,
+                *((0.0,) if _exl3_moe_coop_has_limit2() else ()),
                 True,
                 had_g, had_u, gu_g, gu_u, act_out, d_out, ctr, out,
                 None, None,
@@ -3614,13 +3646,9 @@ def apply_exl3_fused_moe(
             float(limit) if (limit is not None and limit > 0) else 0.0,
         )
         # exllamav3 >= 1.5.0 takes five more positional arguments after num_active.
-        tail = _exl3_moe_tail(fn, _exl3_moe_temp_rows(temps), n_exp)
-        if tail and n_active_host is None:
-            n_active_host = -1
-        if n_active_host is not None:
-            fn(*args, n_active_host, *tail)
-        else:
-            fn(*args)
+        fn(*_exl3_moe_new_args(
+            fn, args, n_active_host, _exl3_moe_temp_rows(temps), n_exp
+        ))
 
     if fat_possible and bool(fat.any().item()):
         fat_order = local.argsort()
