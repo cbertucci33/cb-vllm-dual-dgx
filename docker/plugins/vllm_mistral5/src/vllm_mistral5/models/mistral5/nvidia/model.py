@@ -1051,4 +1051,16 @@ class Mistral5ForConditionalGeneration(
         self._sync_moe_metadata_from_language_model()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        from vllm_mistral5.pack_config import is_native_pack_config
+
+        if is_native_pack_config(self.config):
+            from vllm_mistral5.pack_weights import map_native_pack_weight_name
+
+            def native_weights() -> Iterable[tuple[str, torch.Tensor]]:
+                for name, weight in weights:
+                    target = map_native_pack_weight_name(name)
+                    if target is not None:
+                        yield target, weight
+
+            weights = native_weights()
         return super().load_weights(self._trainer_vision_mapper.apply(weights))
