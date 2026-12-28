@@ -168,6 +168,10 @@ MOE_ACT_RELU2_NOGATE = 2
 # beta = 1.0 term inside act_oai_swiglu (exl3_moe_coop_kernel.cuh:98-107); the
 # only runtime parameter is the symmetric clamp limit.
 MOE_ACT_SWIGLU_OAI = 3
+# Non-gated clamped relu2 (Mistral 5): relu(L*tanh(u/L))^2 with the
+# symmetric limit L from FusedMoEConfig.activation_clamped_relu2_limit;
+# exllamav3_ext MOE_ACT_CLAMPED_RELU2_NOGATE (exl3_moe_common.cuh:11).
+MOE_ACT_CLAMPED_RELU2_NOGATE = 6
 
 # Checkpoint expert-directory families the prescan/per-expert loader may see.
 # Historical layout is layers.N.ffn.experts; NemotronH uses ...mixer.experts,
@@ -1676,6 +1680,8 @@ def resolve_moe_act(layer: torch.nn.Module) -> int:
         return MOE_ACT_RELU2_NOGATE
     if value in ("swigluoai", "swigluoai_uninterleave"):
         return MOE_ACT_SWIGLU_OAI
+    if value == "clamped_relu2_no_mul":
+        return MOE_ACT_CLAMPED_RELU2_NOGATE
     if value.endswith("_no_mul"):
         raise ValueError(
             f"EXL3 fused MoE has no kernel instance for non-gated activation {value!r}"
@@ -1753,6 +1759,23 @@ def resolve_moe_gate_params(layer: torch.nn.Module) -> tuple[float | None, float
             else None
         )
         return None, limit
+    if act == MOE_ACT_CLAMPED_RELU2_NOGATE:
+        # Non-gated clamped relu2: the tanh clamp limit is required and lives
+        # on FusedMoEConfig (the Mistral 5 plugin adds the field).
+        moe_config = getattr(layer, "moe_config", None)
+        raw = getattr(moe_config, "activation_clamped_relu2_limit", None)
+        if raw is None:
+            raw = getattr(layer, "swiglu_limit", None)
+        try:
+            parsed = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            parsed = None
+        if parsed is None or not math.isfinite(parsed) or parsed <= 0:
+            raise ValueError(
+                "EXL3 clamped_relu2_no_mul requires a positive "
+                "activation_clamped_relu2_limit"
+            )
+        return None, parsed
     # Gateless relu2: the symmetric up-clamp limit, if the layer carries one.
     raw = getattr(layer, "swiglu_limit", None)
     try:
