@@ -551,6 +551,12 @@ def _instrument_exl3_linear() -> None:
     Exl3LinearMethod.create_weights = create_weights  # type: ignore[method-assign]
 
 
+def _norm_bits(value: Any) -> Any:
+    """Bit width as int when integral, else float (half-integer EXL3 K)."""
+    number = float(value)
+    return int(number) if number.is_integer() else number
+
+
 def _add_fused_mla_coverage(quant_config: Any) -> None:
     """Cover the fused MLA dual projection the pack stores unfused.
 
@@ -567,7 +573,7 @@ def _add_fused_mla_coverage(quant_config: Any) -> None:
     layers = nr.get("layers")
     if not isinstance(layers, dict) or not layers:
         return
-    base_bits = int(getattr(quant_config, "bits", 4))
+    base_bits = _norm_bits(getattr(quant_config, "bits", 4))
     added = 0
     for key in list(layers):
         key = str(key)
@@ -581,8 +587,8 @@ def _add_fused_mla_coverage(quant_config: Any) -> None:
         if fused in layers:
             continue
         bits = max(
-            int((layers.get(key) or {}).get("bits", base_bits)),
-            int((layers.get(kv) or {}).get("bits", base_bits)),
+            _norm_bits((layers.get(key) or {}).get("bits", base_bits)),
+            _norm_bits((layers.get(kv) or {}).get("bits", base_bits)),
         )
         layers[fused] = {"bits": bits}
         added += 1
@@ -654,16 +660,16 @@ def _patch_exl3_config() -> None:
     def bits_for(self, prefix):
         pair = fused_pair(self, prefix)
         if pair is not None and not orig_matches(self, prefix):
-            base_bits = int(getattr(self, "bits", 4))
+            base_bits = _norm_bits(getattr(self, "bits", 4))
             return max(
-                int(pair[0].get("bits", base_bits)),
-                int(pair[1].get("bits", base_bits)),
+                _norm_bits(pair[0].get("bits", base_bits)),
+                _norm_bits(pair[1].get("bits", base_bits)),
             )
         if not orig_matches(self, prefix):
             key = tail_match(self, prefix)
             if key is not None:
                 layers = self.non_routed_exl3.get("layers") or {}
-                return int((layers.get(key) or {}).get("bits", getattr(self, "bits", 4)))
+                return _norm_bits((layers.get(key) or {}).get("bits", getattr(self, "bits", 4)))
         return orig_bits(self, prefix)
 
     Exl3Config._matches_non_routed_exl3 = matches  # type: ignore[method-assign]
@@ -704,14 +710,14 @@ def _patch_exl3_physical_k_tuple() -> None:
                         try:
                             k = getattr(lin, "K", None)
                             if k is None:
-                                k = int(lin.trellis.shape[-1]) // 16
-                            vals.add(int(k))
+                                k = _norm_bits(int(lin.trellis.shape[-1]) / 16)
+                            vals.add(_norm_bits(k))
                         except Exception:
                             continue
                 if len(vals) == 1:
                     phys = next(iter(vals))
             if phys is not None:
-                pk = int(phys)
+                pk = _norm_bits(phys)
                 layer._exl3_k = pk
                 layer._exl3_k_tuple = (pk, pk, pk)
         return orig(x2d, ids, weights, layer, inners, expert_map, limit)

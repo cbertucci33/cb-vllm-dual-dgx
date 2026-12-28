@@ -131,6 +131,10 @@ def _normalize_exl3_bits(value: Any) -> int | float:
 def _exl3_k_words(bits: int | float) -> int:
     """Trellis width in uint16 words (16*K, 16*K+8 for half-integer K)."""
     return int(round(float(bits) * 16))
+
+def _exl3_bits_from_words(words: int) -> int | float:
+    """Bit-width from a trellis last-dim width (16*K or 16*K+8 for half-K)."""
+    return _normalize_exl3_bits(int(words) / 16)
 SWIGLU_LIMIT_DEFAULT = 10.0
 def _temp_rows_fused() -> int:
     """Row capacity of the shared fused-MoE temp buffers.
@@ -882,7 +886,7 @@ def _try_prescan_trellis_shapes(
                 shape = tuple(desc.shape)
                 if (desc.dtype != "I16" or len(shape) != 3
                         or any(type(x) is not int or x <= 0 for x in shape)
-                        or shape[-1] % 16 or not 2 <= shape[-1] // 16 <= 8
+                        or shape[-1] % 16 not in (0, 8) or _exl3_bits_from_words(shape[-1]) not in _EXL3_VALID_BITS
                         or math.prod(shape) * 2 != desc.nbytes):
                     raise ValueError("invalid EXL3 planned tensor metadata: " + key)
             else:
@@ -1586,11 +1590,11 @@ def assert_exl3_trellis_3d(
             f"EXL3 trellis tile shape {(in_tiles, out_tiles, words)} does "
             f"not cover {in_features}x{out_features} (16-wide tiles)"
         )
-    if words % 16 or not 2 <= words // 16 <= 8:
+    if words % 16 not in (0, 8) or _exl3_bits_from_words(words) not in _EXL3_VALID_BITS:
         raise ValueError(
             f"EXL3 trellis width {words} is not 16*K with K in 2..8"
         )
-    return words // 16
+    return _exl3_bits_from_words(words)
 
 
 def _install_exllamav3_namespace() -> None:
@@ -2364,9 +2368,9 @@ def _exl3_moe_tail(fn, temp_rows: int, n_exp: int, k_max: int | None = None,
         # 03, the K-descending expert order) after m_tile. Passed explicitly because
         # arity alone cannot separate this from the uniform binding's expert_lo/hi.
         if arity is not None and arity >= EXL3_MOE_ARITY_ORDER:
-            return (None, None, 1, int(temp_rows), 16, int(k_max), expert_order)
+            return (None, None, 1, int(temp_rows), 16, _normalize_exl3_bits(k_max), expert_order)
         if arity is not None and arity >= EXL3_MOE_ARITY_KMAX:
-            return (None, None, 1, int(temp_rows), 16, int(k_max))
+            return (None, None, 1, int(temp_rows), 16, _normalize_exl3_bits(k_max))
     if arity is not None and arity >= EXL3_MOE_ARITY_151:
         # expert_lo/expert_hi default to "every expert": the kernel-side filter is
         # a no-op until a caller narrows it (the packed K-group dispatch does).
@@ -2586,7 +2590,7 @@ def build_exl3_fused_state(layer: torch.nn.Module, inners: list[dict[str, Any]])
         # Native p2b does not consume ExLlamaV3 scratch buffers.
         layer._exl3_fused_temps = None
         layer._exl3_fused_concurrency = 0
-        layer._exl3_k = int(layer._exl3_bits)
+        layer._exl3_k = _normalize_exl3_bits(layer._exl3_bits)
         return
     key = (str(device), hidden, intermediate, concurrency)
     temps = _FUSED_TEMP_CACHE.get(key)
@@ -2620,24 +2624,24 @@ def build_exl3_fused_state(layer: torch.nn.Module, inners: list[dict[str, Any]])
         layer._exl3_mixedk_unified = True
         k_gate = (
             torch.tensor(
-                [int(pack["up"].trellis.shape[-1]) // 16 for pack in inners],
+                [_exl3_bits_from_words(pack["up"].trellis.shape[-1]) for pack in inners],
                 dtype=torch.int32,
                 device=device,
             )
             if gateless
             else torch.tensor(
-                [int(pack["gate"].trellis.shape[-1]) // 16 for pack in inners],
+                [_exl3_bits_from_words(pack["gate"].trellis.shape[-1]) for pack in inners],
                 dtype=torch.int32,
                 device=device,
             )
         )
         k_up = torch.tensor(
-            [int(pack["up"].trellis.shape[-1]) // 16 for pack in inners],
+            [_exl3_bits_from_words(pack["up"].trellis.shape[-1]) for pack in inners],
             dtype=torch.int32,
             device=device,
         )
         k_down = torch.tensor(
-            [int(pack["down"].trellis.shape[-1]) // 16 for pack in inners],
+            [_exl3_bits_from_words(pack["down"].trellis.shape[-1]) for pack in inners],
             dtype=torch.int32,
             device=device,
         )
@@ -2650,14 +2654,13 @@ def build_exl3_fused_state(layer: torch.nn.Module, inners: list[dict[str, Any]])
         # pipeline needs) with no device sync and therefore no graph break.
         # max over ALL THREE projections: an expert whose down K exceeds its up K would
         # otherwise select an instance with too few bits cases (__builtin_unreachable).
-        layer._exl3_k_max_launch = int(
+        layer._exl3_k_max_launch = _exl3_bits_from_words(
             max(
                 int(pack[p].trellis.shape[-1])
                 for pack in inners
                 for p in ("gate", "up", "down")
                 if p in pack
             )
-            // 16
         )
         # K-descending expert order (LPT). k_gate/k_up/k_down are per-expert load-time
         # constants, so the permutation and its rank are computed once here and are free
@@ -2680,9 +2683,11 @@ def build_exl3_fused_state(layer: torch.nn.Module, inners: list[dict[str, Any]])
         # VLLM_EXL3_MIXEDK_MODE=grouped.
         groups: dict[tuple[int, int, int], list[int]] = {}
         for e, pack in enumerate(inners):
-            kg = int(pack["up"].trellis.shape[-1] if gateless else pack["gate"].trellis.shape[-1]) // 16
-            ku = int(pack["up"].trellis.shape[-1]) // 16
-            kd = int(pack["down"].trellis.shape[-1]) // 16
+            kg = _exl3_bits_from_words(
+                pack["up"].trellis.shape[-1] if gateless else pack["gate"].trellis.shape[-1]
+            )
+            ku = _exl3_bits_from_words(pack["up"].trellis.shape[-1])
+            kd = _exl3_bits_from_words(pack["down"].trellis.shape[-1])
             groups.setdefault((kg, ku, kd), []).append(e)
         layer._exl3_k_groups = [
             (k_tuple, ids) for k_tuple, ids in sorted(groups.items())
@@ -2750,7 +2755,7 @@ def build_exl3_fused_state(layer: torch.nn.Module, inners: list[dict[str, Any]])
             layer._exl3_packed_id = _pid
             layer._exl3_group_ranges = _ranges
     else:
-        _k_uni = int(layer._exl3_bits)
+        _k_uni = _normalize_exl3_bits(layer._exl3_bits)
         layer._exl3_k = _k_uni
         layer._exl3_k_tuple = (_k_uni, _k_uni, _k_uni)
         layer._exl3_coop_compat = not gateless
@@ -2929,7 +2934,7 @@ def _apply_native_fused_moe(
     )
     xh = x2d.to(dtype=torch.float16).contiguous()
     native_out = torch.empty_like(xh)
-    k = int(getattr(layer, "_exl3_k", getattr(layer, "_exl3_bits", 4)))
+    k = _normalize_exl3_bits(getattr(layer, "_exl3_k", getattr(layer, "_exl3_bits", 4)))
     fn = module.p2b_fused_moe
     extra_args = (intermediate, clamp_limit) if extended_abi else ()
     for row in range(int(x2d.shape[0])):
@@ -3324,10 +3329,10 @@ def apply_exl3_fused_moe(
         ):
             k_tuple = getattr(layer, "_exl3_k_tuple", None)
             if k_tuple is None:
-                k_val = int(getattr(layer, "_exl3_k", 4) or 4)
+                k_val = _normalize_exl3_bits(getattr(layer, "_exl3_k", 4) or 4)
                 kg = ku = kd = k_val
             else:
-                kg, ku, kd = int(k_tuple[0]), int(k_tuple[1]), int(k_tuple[2])
+                kg, ku, kd = (_normalize_exl3_bits(k_tuple[0]), _normalize_exl3_bits(k_tuple[1]), _normalize_exl3_bits(k_tuple[2]))
             dev = x2d.device
             out = torch.empty(tokens, hidden, dtype=torch.float32, device=dev)
             sel_c = local.reshape(tokens, topk).to(torch.int64).contiguous()
@@ -3528,9 +3533,9 @@ def apply_exl3_fused_moe(
                     temps[2],
                     temps[3],
                     moe_act,
-                    int(kg),
-                    int(ku),
-                    int(kd),
+                    kg,
+                    ku,
+                    kd,
                     ptr_tbl["gate_trellis"],
                     ptr_tbl["gate_suh"],
                     ptr_tbl["gate_svh"],
@@ -3608,7 +3613,7 @@ def apply_exl3_fused_moe(
             fn_mk,
             _exl3_moe_temp_rows(temps),
             n_exp,
-            int(getattr(layer, "_exl3_k_max_launch", 8)),
+            _normalize_exl3_bits(getattr(layer, "_exl3_k_max_launch", 8)),
             expert_order,
         )
         n_active_mk = -1 if _exl3_moe_accepts_num_active(fn_mk) else None
@@ -3624,9 +3629,9 @@ def apply_exl3_fused_moe(
         # kernel family that actually ran.
         layer._exl3_last_apply = "batched"
         if k_tuple_single is not None:
-            kg, ku, kd = int(k_tuple_single[0]), int(k_tuple_single[1]), int(k_tuple_single[2])
+            kg, ku, kd = (_normalize_exl3_bits(k_tuple_single[0]), _normalize_exl3_bits(k_tuple_single[1]), _normalize_exl3_bits(k_tuple_single[2]))
         else:
-            k = int(getattr(layer, "_exl3_k", 4) or 4)
+            k = _normalize_exl3_bits(getattr(layer, "_exl3_k", 4) or 4)
             kg = ku = kd = k
         args = (
             xh,
@@ -3856,7 +3861,7 @@ def _derive_non_routed_from_tensor_storage(
         if f"{base}.k_proj" in layers and f"{base}.v_proj" in layers:
             fused = f"{base}.qkv_proj"
             max_bits = max(
-                int(layers[f"{base}.{p}"]["bits"]) for p in ("q_proj", "k_proj", "v_proj")
+                _normalize_exl3_bits(layers[f"{base}.{p}"]["bits"]) for p in ("q_proj", "k_proj", "v_proj")
             )
             fused_added[fused] = {"bits": max_bits}
     layers.update(fused_added)
@@ -4061,7 +4066,7 @@ class Exl3Config(QuantizationConfig):
         # Check layer_bits override for this suffix
         layer_bits = self.non_routed_exl3.get("layer_bits", {})
         if matched_suffix in layer_bits:
-            return int(layer_bits[matched_suffix])
+            return _normalize_exl3_bits(layer_bits[matched_suffix])
         # Fall back to non_routed_exl3 bits or base bits
         return _normalize_exl3_bits(self.non_routed_exl3.get("bits", self.bits))
 
@@ -5041,8 +5046,8 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                 inners.append({"gate": None, "up": up, "down": down})
                 k_values.extend(
                     [
-                        int(ut.shape[-1]) // 16,
-                        int(dt.shape[-1]) // 16,
+                        _exl3_bits_from_words(ut.shape[-1]),
+                        _exl3_bits_from_words(dt.shape[-1]),
                     ]
                 )
                 continue
@@ -5070,9 +5075,9 @@ class Exl3MoEMethod(FusedMoEMethodBase):
             inners.append({"gate": gate, "up": up, "down": down})
             k_values.extend(
                 [
-                    int(gt.shape[-1]) // 16,
-                    int(ut.shape[-1]) // 16,
-                    int(dt.shape[-1]) // 16,
+                    _exl3_bits_from_words(gt.shape[-1]),
+                    _exl3_bits_from_words(ut.shape[-1]),
+                    _exl3_bits_from_words(dt.shape[-1]),
                 ]
             )
         layer._exl3_inners = inners
@@ -5080,9 +5085,9 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         layer._exl3_mixed_k = mixed_k
         k_tuples = {
             (
-                int(pack["up"].trellis.shape[-1] if gateless else pack["gate"].trellis.shape[-1]) // 16,
-                int(pack["up"].trellis.shape[-1]) // 16,
-                int(pack["down"].trellis.shape[-1]) // 16,
+                _exl3_bits_from_words(pack["up"].trellis.shape[-1] if gateless else pack["gate"].trellis.shape[-1]),
+                _exl3_bits_from_words(pack["up"].trellis.shape[-1]),
+                _exl3_bits_from_words(pack["down"].trellis.shape[-1]),
             )
             for pack in inners
         }
