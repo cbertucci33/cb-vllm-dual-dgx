@@ -3126,9 +3126,18 @@ def apply_exl3_batched_fat(
         # projection (e.g. NemotronH up-K4/down-K5). The w13 side must use the
         # up width and the down side the down width; a single scalar K is only
         # valid for uniform-K layers.
-        k_gate = int(getattr(gate, "K", 4))
-        k_up = int(getattr(up, "K", k_gate))
-        k_down = int(getattr(down, "K", k_up))
+        def _proj_bits(proj: Any, default: Any) -> Any:
+            shape = getattr(getattr(proj, "trellis", None), "shape", None)
+            if shape is not None and len(shape) >= 3:
+                return _normalize_exl3_bits(int(shape[2]) / 16)
+            try:
+                return _normalize_exl3_bits(getattr(proj, "K", default))
+            except (TypeError, ValueError):
+                return default
+
+        k_gate = _proj_bits(gate, 4)
+        k_up = _proj_bits(up, k_gate) if up is not None else k_gate
+        k_down = _proj_bits(down, k_up)
         if not gateless and not distinct_gu and (k_gate != k_up):
             raise RuntimeError(
                 "EXL3 fat packed gate/up path requires equal gate/up K; got "
