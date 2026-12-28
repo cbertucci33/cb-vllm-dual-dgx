@@ -207,14 +207,15 @@ def _install_exl3_prefix_bridge() -> None:
     def matches(self: Any, prefix: str) -> bool:
         if orig_match(self, prefix):
             return True
+        sources = native_pack_ledger_sources(prefix)
+        if not sources:
+            return False
         layers = (self.non_routed_exl3 or {}).get("layers", {})
-        return any(
-            source in layers for source in native_pack_ledger_sources(prefix)
-        )
+        return any(source in layers for source in sources)
 
     def bits_for(self: Any, prefix: str) -> Any:
         layers = (self.non_routed_exl3 or {}).get("layers", {})
-        for source in native_pack_ledger_sources(prefix):
+        for source in native_pack_ledger_sources(prefix) or []:
             entry = layers.get(source)
             if entry is not None and "bits" in entry:
                 return entry["bits"]
