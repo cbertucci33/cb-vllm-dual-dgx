@@ -1028,8 +1028,11 @@ class DraftVocab:
         return out
 
 
+_UNSET = object()
+
+
 def load_draft_token_map(
-    model: nn.Module, vllm_config: "VllmConfig", quantization: Any = None
+    model: nn.Module, vllm_config: "VllmConfig", quantization: Any = _UNSET
 ) -> None:
     """Restrict a drafter's `DraftVocab` to `speculative_config.draft_token_map`.
 
@@ -1062,11 +1065,15 @@ def load_draft_token_map(
     ):
         if eos is not None:
             eos_ids.extend(eos if isinstance(eos, (list, tuple)) else [eos])
+    if quantization is _UNSET:
+        quantization = spec.draft_lm_head_quantization
+    if quantization == "none":
+        quantization = None
     draft_vocab.load_token_map(
         model.lm_head,
         load_draft_token_ids(spec.draft_token_map, eos_ids),
         spec.draft_token_map_dynamic_rows,
-        quantization if quantization is not None else spec.draft_lm_head_quantization,
+        quantization,
     )
     if isinstance(draft_vocab.rows, ParallelLMHead):
         # A submodule, so that refresh_quantized_lm_heads re-derives it from
