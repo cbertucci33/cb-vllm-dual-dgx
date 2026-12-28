@@ -3907,7 +3907,6 @@ def _read_sidecar_tensor_storage() -> Any:
     return ts if isinstance(ts, dict) and ts else None
 
 
-@register_quantization_config("exl3")
 def _native_pack_ledger_sources(prefix: str) -> list[str] | None:
     """Native-pack target prefix -> native ledger prefixes (Mistral 5 layout)."""
     if prefix == "lm_head":
@@ -3940,6 +3939,7 @@ def _native_pack_ledger_sources(prefix: str) -> list[str] | None:
     return [native + rest.replace("self_attn.", "mixer.", 1)]
 
 
+@register_quantization_config("exl3")
 class Exl3Config(QuantizationConfig):
     """Routed-experts-only EXL3/MCG. Dense / shared / attention stay native."""
 
