@@ -64,7 +64,7 @@ _VISION_MAP = {
     "model.vision_tower.ln_pre.": "vision_encoder.ln_pre.",
     "model.vision_tower.patch_conv.": "vision_encoder.patch_conv.",
     "model.vision_tower.layers.": "vision_encoder.transformer.layers.",
-    "model.multi_modal_projector.patch_merger.": "patch_merger.",
+    "model.multi_modal_projector.patch_merger.": "patch_merger.merging_layer.",
     "model.multi_modal_projector.pre_mm_projector_norm.": (
         "pre_mm_projector_norm."
     ),
