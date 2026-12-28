@@ -1063,6 +1063,10 @@ class Mistral5ForConditionalGeneration(
                 for name, weight in raw_weights:
                     target = map_native_pack_weight_name(name)
                     if target is not None:
+                        if target.endswith(".self_attn.conv1d.weight") and (
+                            weight.ndim == 3 and weight.shape[1] == 1
+                        ):
+                            weight = weight.squeeze(1)
                         yield target, weight
 
             weights = native_weights()
