@@ -65,9 +65,22 @@ RUN uv pip install --python /opt/venv/bin/python \
 RUN cd /w/vllm && VLLM_TARGET_DEVICE=cuda VLLM_USE_PRECOMPILED=0 \
     uv pip install --python /opt/venv/bin/python --no-build-isolation --reinstall-package vllm -v .
 
+# EXL3 kernels: exllamav3 fork v1.7.6 (LinearEXL3 + compiled exllamav3_ext)
+RUN git clone https://github.com/cbertucci33/ExLlamaV3-Streamer.git /w/exllamav3 && \
+    cd /w/exllamav3 && git checkout --detach 9ee1f77206c7b36145c0ed55f168d2b07da6087d && \
+    uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps --reinstall .
+
 # Mistral 5 model plugin (vllm.general_plugins entry point; core stays upstream)
 COPY docker/plugins/vllm_mistral5 /opt/plugins/vllm_mistral5
 RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps /opt/plugins/vllm_mistral5
+
+# EXL3 quantization plugin (vllm.general_plugins entry point)
+COPY docker/plugins/vllm_exl3 /opt/plugins/vllm_exl3
+RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps /opt/plugins/vllm_exl3
+
+# GLM 5.9 projection fix for EXL3 checkpoints (vllm.general_plugins entry point)
+COPY docker/plugins/vllm_glm5next_fix /opt/plugins/vllm_glm5next_fix
+RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps /opt/plugins/vllm_glm5next_fix
 
 # smoke: imports, arch, b12x presence
 RUN /opt/venv/bin/python - <<'PY'
@@ -75,15 +88,15 @@ import torch, vllm, flashinfer, importlib.util
 print("torch", torch.__version__)
 print("vllm", vllm.__version__)
 print("flashinfer", flashinfer.__version__)
-import vllm_mistral5
+import vllm_mistral5  # noqa: F401
 from importlib.metadata import entry_points
-print("mistral5 plugin:", [ep.value for ep in entry_points(group="vllm.general_plugins") if "mistral5" in ep.value])
+print("plugins:", sorted(ep.value for ep in entry_points(group="vllm.general_plugins")))
 print("b12x package:", importlib.util.find_spec("b12x") is not None)
 print("b12x experimental:", importlib.util.find_spec("flashinfer.experimental.b12x") is not None)
 PY
 
 # shrink: drop the wheel cache and build trees (uv cache alone was 29G)
-RUN rm -rf /root/.cache/uv /root/.cache/pip /w/flashinfer /w/vllm /tmp/* && \
+RUN rm -rf /root/.cache/uv /root/.cache/pip /w/flashinfer /w/vllm /w/exllamav3 /tmp/* && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 

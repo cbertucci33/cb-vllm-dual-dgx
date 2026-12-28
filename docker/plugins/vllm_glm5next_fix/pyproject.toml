@@ -13,6 +13,6 @@ dependencies = ["vllm==0.35.1.dev10+g7c180cc04"]
 [project.entry-points."vllm.general_plugins"]
 glm5next_fix = "vllm_glm5next_fix:register"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["vllm_glm5next_fix*"]
+[tool.setuptools]
+packages = ["vllm_glm5next_fix"]
+package-dir = {"vllm_glm5next_fix" = "."}

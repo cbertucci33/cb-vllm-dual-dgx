@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-exl3"
+version = "0.1.0"
+description = "EXL3 quantization support plugin for vLLM"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+
+[project.entry-points."vllm.general_plugins"]
+exl3 = "vllm_exl3:register"
+
+[tool.setuptools]
+packages = ["vllm_exl3"]
+package-dir = {"vllm_exl3" = "."}
