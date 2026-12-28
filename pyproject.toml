@@ -61,6 +61,9 @@ include = ["vllm*"]
 "docker/patches/eugr/**" = ["ALL"]
 # Vendored ERNIE plugin source (verbatim from the vllm-ernie plugin repo).
 "docker/plugins/vllm_ernie/**" = ["ALL"]
+# Vendored main-branch plugins (EXL3 overlay and GLM5next EXL3 fix).
+"docker/plugins/vllm_exl3/**" = ["ALL"]
+"docker/plugins/vllm_glm5next_fix/**" = ["ALL"]
 # Vendored upstream Mistral 5 model code (imports rewritten to the plugin).
 "docker/plugins/vllm_mistral5/src/vllm_mistral5/models/**" = ["ALL"]
 "docker/plugins/vllm_mistral5/src/vllm_mistral5/experts/**" = ["ALL"]

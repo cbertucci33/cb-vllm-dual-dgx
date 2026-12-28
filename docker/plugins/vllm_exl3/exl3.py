@@ -115,6 +115,22 @@ MCG_MARKER_SIGNED_INT32 = -877912083
 MUL1_MULTIPLIER = 0x83DCD12D
 MUL1_MARKER_SIGNED_INT32 = -2082680531
 EXL3_SUFFIXES = ("trellis", "suh", "svh", "mcg", "mul1")
+
+# Bitrates accepted from EXL3 packs: integer K 1..8 and the mul1
+# half-integer rates the exllamav3 kernels instantiate (1.5/2.5/3.5).
+_EXL3_HALF_BITS = (1.5, 2.5, 3.5)
+_EXL3_VALID_BITS = (1, 2, 3, 4, 5, 6, 7, 8) + _EXL3_HALF_BITS
+
+
+def _normalize_exl3_bits(value: Any) -> int | float:
+    """Return an int for integer bitrates, else the float bitrate."""
+    number = float(value)
+    return int(number) if number.is_integer() else number
+
+
+def _exl3_k_words(bits: int | float) -> int:
+    """Trellis width in uint16 words (16*K, 16*K+8 for half-integer K)."""
+    return int(round(float(bits) * 16))
 SWIGLU_LIMIT_DEFAULT = 10.0
 def _temp_rows_fused() -> int:
     """Row capacity of the shared fused-MoE temp buffers.
@@ -2727,7 +2743,12 @@ def _native_moe_dimensions_supported(
     hidden_meta = int(getattr(layer, "_exl3_hidden_size", x2d.shape[1]))
     inter_meta = int(getattr(layer, "_exl3_intermediate_local", 2048))
     rows = int(x2d.shape[0])
-    bits = int(getattr(layer, "_exl3_k", getattr(layer, "_exl3_bits", -1)))
+    _raw_bits = getattr(layer, "_exl3_k", getattr(layer, "_exl3_bits", -1))
+    bits = (
+        int(_raw_bits)
+        if isinstance(_raw_bits, (int, float)) and float(_raw_bits).is_integer()
+        else -1
+    )
     if not (
         rows >= 1
         and int(x2d.shape[1]) == hidden_meta == 4096
@@ -3745,10 +3766,10 @@ def _derive_non_routed_from_tensor_storage(
             continue
         bits = spec.get("bits_per_weight")
         try:
-            bits = int(bits)
+            bits = _normalize_exl3_bits(bits)
         except (TypeError, ValueError):
             continue
-        if not 2 <= bits <= 8:
+        if bits not in _EXL3_VALID_BITS:
             continue
         # Checkpoint names use the HF prefix (backbone.*); vLLM's weight
         # mapper renames backbone->model before get_quant_method sees the
@@ -3817,7 +3838,7 @@ class Exl3Config(QuantizationConfig):
         **kwargs: Any,
     ) -> None:
         super().__init__()
-        self.bits = int(bits)
+        self.bits = _normalize_exl3_bits(bits)
         self.codebook = str(codebook)
         self.scope = str(scope)
         # Optional per-layer override, e.g. {"42": 3, "27": 3}. Layers absent
@@ -3827,11 +3848,11 @@ class Exl3Config(QuantizationConfig):
         # check under the base K.
         raw_layer_bits = kwargs.pop("layer_bits", None) or {}
         self.layer_bits: dict[int | str, int] = {
-            (int(k) if isinstance(k, int) or str(k).lstrip("-").isdigit() else str(k)): int(v)
+            (int(k) if isinstance(k, int) or str(k).lstrip("-").isdigit() else str(k)): _normalize_exl3_bits(v)
             for k, v in dict(raw_layer_bits).items()
         }
         for layer_idx, layer_k in self.layer_bits.items():
-            if layer_k not in (2, 3, 4, 5, 6):
+            if layer_k not in _EXL3_VALID_BITS:
                 raise ValueError(
                     f"unsupported EXL3 bits={layer_k} for layer {layer_idx}"
                 )
@@ -3841,11 +3862,11 @@ class Exl3Config(QuantizationConfig):
         self.non_routed_exl3: dict[str, Any] = dict(raw_nr_exl3) if raw_nr_exl3 else {}
         # Validate non-routed bits if present
         nr_bits = self.non_routed_exl3.get("bits")
-        if nr_bits is not None and nr_bits not in (2, 3, 4, 5, 6):
+        if nr_bits is not None and _normalize_exl3_bits(nr_bits) not in _EXL3_VALID_BITS:
             raise ValueError(f"unsupported non_routed_exl3 bits={nr_bits}")
         nr_layer_bits = self.non_routed_exl3.get("layer_bits", {})
         for suffix, k in (nr_layer_bits or {}).items():
-            if k not in (2, 3, 4, 5, 6):
+            if _normalize_exl3_bits(k) not in _EXL3_VALID_BITS:
                 raise ValueError(
                     f"unsupported non_routed_exl3 bits={k} for suffix {suffix}"
                 )
@@ -3857,7 +3878,7 @@ class Exl3Config(QuantizationConfig):
                     f"non_routed_exl3 layers[{prefix}] must be a dict, got {type(layer_cfg)}"
                 )
             layer_bits = layer_cfg.get("bits")
-            if layer_bits is not None and layer_bits not in (2, 3, 4, 5, 6):
+            if layer_bits is not None and _normalize_exl3_bits(layer_bits) not in _EXL3_VALID_BITS:
                 raise ValueError(
                     f"unsupported non_routed_exl3 layers[{prefix}] bits={layer_bits}"
                 )
@@ -3885,7 +3906,7 @@ class Exl3Config(QuantizationConfig):
             raise ValueError(
                 f"unsupported codebook={self.codebook!r}; must be 'mcg' or 'mul1'"
             )
-        if self.bits not in (2, 3, 4, 5, 6):
+        if self.bits not in _EXL3_VALID_BITS:
             raise ValueError(f"unsupported EXL3 bits={self.bits}")
 
 
@@ -3966,8 +3987,8 @@ class Exl3Config(QuantizationConfig):
         if layers and prefix in layers:
             layer_cfg = layers[prefix]
             if "bits" in layer_cfg:
-                return int(layer_cfg["bits"])
-            return int(self.non_routed_exl3.get("bits", self.bits))
+                return _normalize_exl3_bits(layer_cfg["bits"])
+            return _normalize_exl3_bits(self.non_routed_exl3.get("bits", self.bits))
         # Fall back to suffix matching
         modules = self.non_routed_exl3.get("modules", [])
         matched_suffix = None
@@ -3982,7 +4003,7 @@ class Exl3Config(QuantizationConfig):
         if matched_suffix in layer_bits:
             return int(layer_bits[matched_suffix])
         # Fall back to non_routed_exl3 bits or base bits
-        return int(self.non_routed_exl3.get("bits", self.bits))
+        return _normalize_exl3_bits(self.non_routed_exl3.get("bits", self.bits))
 
     def _bf16_shards_for(self, prefix: str) -> list[int]:
         """Get bf16 shard indices for a non_routed_exl3 layer from the layers dict."""
@@ -4021,7 +4042,7 @@ class Exl3Config(QuantizationConfig):
             "mtp_experts_start_layer",
         }
         inst = cls(
-            bits=int(config.get("bits", 4)),
+            bits=config.get("bits", 4),
             codebook=str(config.get("codebook", "mcg")),
             scope=str(config.get("scope", "glm53_routed_experts_only")),
             non_routed_exl3=config.get("non_routed_exl3"),
@@ -4312,7 +4333,9 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         super().__init__(moe)
         self.quant_config = quant_config
         # One method instance per RoutedExperts layer, so this is per-layer K.
-        self.bits = int(bits) if bits is not None else quant_config.bits
+        self.bits = (
+            _normalize_exl3_bits(bits) if bits is not None else quant_config.bits
+        )
         self._logged = False
 
     def get_fused_moe_quant_config(self, layer: "RoutedExperts") -> FusedMoEQuantConfig | None:
@@ -4402,7 +4425,7 @@ class Exl3MoEMethod(FusedMoEMethodBase):
         # Default/base K from config. Real DSV4.1 4.75bpw packs are mixed-K
         # even within a single expert (w1/w2/w3 can differ). Trellis storage is
         # therefore ragged and sized on load from the checkpoint tensor itself.
-        k_words = self.bits * 16
+        k_words = _exl3_k_words(self.bits)
         in_tiles = hidden_size // 16
         out_tiles = intermediate_size_per_partition // 16
 
@@ -4661,9 +4684,10 @@ class Exl3MoEMethod(FusedMoEMethodBase):
                     f"expert={expert_id}: got {tuple(sharded.shape)} "
                     f"expected prefix {expect_prefix}+K_words"
                 )
-            if int(sharded.shape[-1]) % 16 != 0:
+            if int(sharded.shape[-1]) % 16 not in (0, 8):
                 raise RuntimeError(
-                    f"EXL3 trellis K_words not multiple of 16: {tuple(sharded.shape)}"
+                    "EXL3 trellis K_words width must be 16*K (or 16*K+8 "
+                    f"for half-integer mul1 K): {tuple(sharded.shape)}"
                 )
 
             use_arena = _exl3_trellis_arena_enabled()
@@ -5829,7 +5853,9 @@ class Exl3LinearMethod(LinearMethodBase):
 
     def __init__(self, quant_config: Exl3Config, bits: int | None = None) -> None:
         self.quant_config = quant_config
-        self.bits = int(bits) if bits is not None else quant_config.bits
+        self.bits = (
+            _normalize_exl3_bits(bits) if bits is not None else quant_config.bits
+        )
         self._logged = False
 
     def _indexer_shards(self, layer, n_shards: int) -> tuple[int, ...]:
@@ -5913,7 +5939,7 @@ class Exl3LinearMethod(LinearMethodBase):
             bf16_shards = sorted(set(bf16_shards) | set(indexer_shards))
 
         # K words per shard
-        k_words = self.bits * 16
+        k_words = _exl3_k_words(self.bits)
 
         # EXL3 pads both matrix dims to multiples of 128 (zeros at the end;
         # padded output columns carry svh = 0, padded input rows only see
