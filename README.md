@@ -13,6 +13,7 @@ Models:
 - Ling 3.2 Air
 - Hy4 Flash
 - LFM 3 VL
+- Mistral NemoChonk 5 Nano and Flash
 
 Quantization formats:
 - EXL3 quants
@@ -32,7 +33,7 @@ continuously; `main` only moves when a release is cut.
 
 | Branch | Purpose |
 | --- | --- |
-| `main` | Current release (Release 11) |
+| `main` | Current release (Release 12) |
 | `dev` | Ongoing work |
 | `release-9` | Previous archived release |
 
