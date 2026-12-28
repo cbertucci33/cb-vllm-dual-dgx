@@ -16,6 +16,7 @@ import re
 
 __all__ = [
     "is_native_pack_config",
+    "map_native_pack_mtp_name",
     "map_native_pack_weight_name",
     "native_pack_ledger_sources",
 ]
@@ -144,6 +145,30 @@ def map_native_pack_weight_name(name: str) -> str | None:
 # Reverse mapping for EXL3 ledger coverage (target module prefix ->
 # native ledger prefixes).  The exl3 plugin asks for target module prefixes
 # after stripping the leading ``language_model.``.
+_MTP_NATIVE_LAYER_RE = re.compile(r"^mtp\.layers\.(\d+)\.(.+)$")
+
+
+def map_native_pack_mtp_name(name: str) -> str | None:
+    """Map a native-pack MTP tensor to the consolidated ``mtp_*`` layout."""
+    if not name.startswith("mtp."):
+        return None
+    if name.startswith("mtp.fc."):
+        return "mtp_linear." + name[len("mtp.fc.") :]
+    if name.startswith("mtp.pre_fc_norm_embedding."):
+        return "mtp_norm_e." + name[len("mtp.pre_fc_norm_embedding.") :]
+    if name.startswith("mtp.pre_fc_norm_hidden."):
+        return "mtp_norm_h." + name[len("mtp.pre_fc_norm_hidden.") :]
+    if name.startswith("mtp.norm."):
+        return "mtp_norm." + name[len("mtp.norm.") :]
+    match = _MTP_NATIVE_LAYER_RE.match(name)
+    if match is None:
+        return None
+    mapped = _map_layer_rest(match.group(2))
+    if mapped is None:
+        return None
+    return f"mtp_layers.{match.group(1)}.{mapped}"
+
+
 def native_pack_ledger_sources(prefix: str) -> list[str] | None:
     """Return native ledger prefixes for a target module prefix, if known."""
     if prefix == "lm_head":

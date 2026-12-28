@@ -331,6 +331,11 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
 
         draft_quant_config = get_draft_quant_config(vllm_config)
         if draft_quant_config is not None:
+            from vllm_mistral5.pack_config import configure_native_pack_mtp_quant
+
+            configure_native_pack_mtp_quant(
+                draft_quant_config, layer_offset, int(draft_hf_config.num_hidden_layers)
+            )
             configure_quant_config(draft_quant_config, type(self))
 
         self.config = draft_hf_config
@@ -393,7 +398,7 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         return self.logits_processor(self.lm_head, hidden_states)
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
-        return name.startswith("mtp_")
+        return name.startswith("mtp_") or name.startswith("mtp.")
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
@@ -414,13 +419,21 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
             (name, w) for name, w in weights if self.is_checkpoint_tensor_used(name)
         )
         latent_shortcut = bool(getattr(self.config, "latent_moe_shortcut", False))
+        from vllm_mistral5.pack_weights import map_native_pack_mtp_name
+
+        def _map(raw_name: str) -> str | None:
+            native = map_native_pack_mtp_name(raw_name)
+            if native is not None:
+                raw_name = native
+            return map_mistral5_mtp_weight_name(
+                raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut
+            )
+
         prepared = prepare_mistral5_weights(
             self,
             self.packed_modules_mapping,
             mtp_weights,
-            lambda raw_name: map_mistral5_mtp_weight_name(
-                raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut
-            ),
+            _map,
         )
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())

@@ -184,6 +184,46 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def configure_native_pack_mtp_quant(
+    quant_config: Any, layer_offset: int, num_layers: int
+) -> None:
+    """Give the EXL3 draft config its MTP coverage for native packs."""
+    raw = getattr(quant_config, "raw_config", None)
+    if not isinstance(raw, dict):
+        return
+    mtp_bits = raw.get("mtp_bits")
+    if not mtp_bits:
+        return
+    bits = int(mtp_bits)
+    layer_bits = getattr(quant_config, "layer_bits", None)
+    if not isinstance(layer_bits, dict):
+        layer_bits = {}
+        quant_config.layer_bits = layer_bits
+    nr = getattr(quant_config, "non_routed_exl3", None)
+    if not isinstance(nr, dict):
+        nr = {}
+        quant_config.non_routed_exl3 = nr
+    layers = nr.get("layers")
+    if not isinstance(layers, dict):
+        layers = {}
+        nr["layers"] = layers
+    draft_linears = (
+        "self_attn.qkv_proj",
+        "self_attn.o_proj",
+        "mlp.routed_expert_down_proj",
+        "mlp.routed_expert_up_proj",
+        "mlp.shared_experts.w1",
+        "mlp.shared_experts.w2",
+    )
+    for i in range(int(num_layers)):
+        idx = int(layer_offset) + i
+        layer_bits[idx] = bits
+        base = f"model.layers.{idx}."
+        for suffix in draft_linears:
+            layers.setdefault(base + suffix, {"bits": bits})
+    layers.setdefault("model.eagle_linear", {"bits": bits})
+
+
 def _install_exl3_prefix_bridge() -> None:
     """Teach Exl3Config to resolve native-pack module prefixes.
 
