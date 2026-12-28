@@ -726,3 +726,5 @@ def apply() -> None:
     _install_breakable_cudagraph_archs()
     _install_attention_op()
     _install_draft_max_model_len_hook()
+    from vllm_mistral5.pack_config import install as _install_pack_config
+    _install_pack_config()
