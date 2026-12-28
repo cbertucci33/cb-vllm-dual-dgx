@@ -18,7 +18,6 @@ __all__ = [
     "is_native_pack_config",
     "map_native_pack_mtp_name",
     "map_native_pack_weight_name",
-    "native_pack_ledger_sources",
 ]
 
 _LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
@@ -167,53 +166,3 @@ def map_native_pack_mtp_name(name: str) -> str | None:
     if mapped is None:
         return None
     return f"mtp_layers.{match.group(1)}.{mapped}"
-
-
-def native_pack_ledger_sources(prefix: str) -> list[str] | None:
-    """Return native ledger prefixes for a target module prefix, if known."""
-    if prefix == "lm_head":
-        return ["lm_head"]
-    match = re.match(r"^model\.layers\.(\d+)\.(.+)$", prefix)
-    if match is None:
-        return None
-    block, rest = match.groups()
-    native = f"model.language_model.layers.{block}."
-    if rest == "self_attn.wqkv_gate":
-        return [
-            native + "mixer.q_proj",
-            native + "mixer.k_proj",
-            native + "mixer.v_proj",
-            native + "mixer.o_gate_proj",
-        ]
-    if rest == "self_attn.o_proj":
-        return [native + "mixer.o_proj"]
-    if rest == "self_attn.conv1d":
-        return [native + "mixer.conv1d"]
-    if rest == "self_attn.w_decay_beta":
-        return [native + "mixer.decay_proj", native + "mixer.beta_proj"]
-    if rest == "self_attn.qkv_proj":
-        return [
-            native + "mixer.q_proj",
-            native + "mixer.k_proj",
-            native + "mixer.v_proj",
-        ]
-    if rest == "mlp.w1":
-        return [native + "ffn.w1"]
-    if rest == "mlp.w2":
-        return [native + "ffn.w2"]
-    if rest == "mlp.shared_experts.w1":
-        return [native + "ffn.shared_w1"]
-    if rest == "mlp.shared_experts.w2":
-        return [native + "ffn.shared_w2"]
-    if rest == "mlp.routed_expert_down_proj":
-        return [native + "ffn.routed_expert_down_proj"]
-    if rest == "mlp.routed_expert_up_proj":
-        return [native + "ffn.routed_expert_up_proj"]
-    if rest == "self_attn.indexer.wk_weights_proj":
-        return [
-            native + "mixer.indexer_wk",
-            native + "mixer.indexer_weights_proj",
-        ]
-    if rest == "self_attn.indexer.wq_b":
-        return [native + "mixer.indexer_wq_b"]
-    return [native + rest.replace("self_attn.", "mixer.", 1)]

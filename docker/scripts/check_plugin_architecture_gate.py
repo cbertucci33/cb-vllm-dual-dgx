@@ -82,8 +82,49 @@ def run(code: str, env_value: str | None) -> tuple[int, str, str]:
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def main() -> int:
+def check_argv_detection() -> bool:
+    import importlib
+    import tempfile
+    from pathlib import Path
+
     ok = True
+    gates = (
+        "vllm_mistral5._arch_gate",
+        "vllm_glm5next_fix._arch_gate",
+        "vllm_ernie._arch_gate",
+        "vllm_hy4_flash._arch_gate",
+        "vllm_ling_3_2_air._arch_gate",
+    )
+    for modname in gates:
+        mod = importlib.import_module(modname)
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "config.json").write_text(
+                '{"model_type": "qwen4_moe", '
+                '"architectures": ["Qwen4ForConditionalGeneration"]}'
+            )
+            saved_argv = sys.argv
+            saved_env = os.environ.pop("VLLM_SERVED_ARCH_INFO", None)
+            try:
+                sys.argv = ["vllm", "serve", td]
+                info = mod.serving_info()
+                if not info or "qwen4_moe" not in info.get("model_types", []):
+                    ok = False
+                    print(f"FAIL {modname} argv detection: {info!r}")
+                elif not os.environ.get("VLLM_SERVED_ARCH_INFO"):
+                    ok = False
+                    print(f"FAIL {modname} did not cache env")
+                else:
+                    print(f"ok   {modname} argv detection")
+            finally:
+                sys.argv = saved_argv
+                os.environ.pop("VLLM_SERVED_ARCH_INFO", None)
+                if saved_env is not None:
+                    os.environ["VLLM_SERVED_ARCH_INFO"] = saved_env
+    return ok
+
+
+def main() -> int:
+    ok = check_argv_detection()
     for name, (markers, code) in PLUGINS.items():
         for label, env_value, expect in (
             ("foreign", FOREIGN, "PATCHED False"),
