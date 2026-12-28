@@ -18,9 +18,15 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.mtp_validation import (
-    is_mtp_completeness_check_enabled,
-)
+try:
+    from vllm.model_executor.model_loader.mtp_validation import (
+        is_mtp_completeness_check_enabled,
+    )
+except Exception:
+    import os as _os
+
+    def is_mtp_completeness_check_enabled(*_args, **_kwargs) -> bool:
+        return _os.getenv("VLLM_MTP_COMPLETENESS_CHECK", "0") == "1"
 from vllm.model_executor.models.deepseek_mtp import SharedHead
 from vllm.model_executor.models.utils import (
     get_spec_layer_idx_from_weight_name,

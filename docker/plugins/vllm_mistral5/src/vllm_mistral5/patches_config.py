@@ -637,6 +637,15 @@ def _install_draft_max_model_len_hook() -> None:
         return
 
     def configure(cls: Any, spec: Any) -> None:
+        target_cfg = getattr(spec, "target_model_config", None)
+        target_hf = getattr(target_cfg, "hf_config", None)
+        target_text = getattr(target_hf, "text_config", target_hf)
+        if getattr(target_text, "model_type", None) not in (
+            "mistral5",
+            "mistral5_mtp",
+        ):
+            return original_func(cls, spec)
+
         from vllm.config.speculative import SpeculativeConfig
 
         original_helper = (

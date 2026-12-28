@@ -41,27 +41,22 @@ def _patch_quantization() -> None:
 
 
 def _patch_deep_gemm_support() -> None:
-    """Allow DeepGEMM on SM121 (GB10), matching upstream main.
+    """Treat SM121 as DeepGEMM-capable inside the Mistral 5 indexer only."""
+    from vllm.platforms import current_platform
+    from vllm_mistral5.models.mistral5.nvidia import indexer as indexer_mod
 
-    Mistral 5's DSA indexer pads its Q heads to 32 for DeepGEMM's MQA-logits
-    kernels only when `is_deep_gemm_supported()` is true; 0.35 excluded SM121
-    even though the stack supports it.
-    """
-    from vllm.platforms.cuda import CudaPlatform
-
-    if getattr(CudaPlatform.support_deep_gemm, "_mistral5_unlocked", False):
+    if getattr(indexer_mod, "_mistral5_deep_gemm_unlocked", False):
         return
 
-    def support_deep_gemm(cls) -> bool:
-        """Currently, only Hopper and Blackwell GPUs are supported."""
+    def support_deep_gemm() -> bool:
         return (
-            cls.is_device_capability(90)
-            or cls.is_device_capability_family(100)
-            or cls.is_device_capability_family(120)
+            current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability_family(120)
         )
 
-    support_deep_gemm._mistral5_unlocked = True
-    CudaPlatform.support_deep_gemm = classmethod(support_deep_gemm)
+    indexer_mod.is_deep_gemm_supported = support_deep_gemm
+    indexer_mod._mistral5_deep_gemm_unlocked = True
 
 
 def _patch_ll_bf16_splitk() -> None:

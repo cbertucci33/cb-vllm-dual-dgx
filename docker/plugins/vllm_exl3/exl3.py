@@ -3808,6 +3808,33 @@ def _prefix_has_suffix(prefix: str, suffix: str) -> bool:
     return prefix == suffix or prefix.endswith("." + suffix)
 
 
+def _ensure_fused_projection_coverage(layers: dict[str, Any]) -> None:
+    """Add fused qkv / MLA pair coverage entries implied by a pack ledger."""
+    added: dict[str, dict[str, Any]] = {}
+    for key in list(layers.keys()):
+        key = str(key)
+        m = re.search(r"^(.*)\.q_proj$", key)
+        if m:
+            base = m.group(1)
+            if f"{base}.k_proj" in layers and f"{base}.v_proj" in layers:
+                bits = max(
+                    _normalize_exl3_bits(layers[f"{base}.{p}"]["bits"])
+                    for p in ("q_proj", "k_proj", "v_proj")
+                )
+                added[f"{base}.qkv_proj"] = {"bits": bits}
+        if key.endswith(".q_a_proj"):
+            base = key[: -len(".q_a_proj")]
+            kv = base + ".kv_a_proj_with_mqa"
+            if kv in layers:
+                bits = max(
+                    _normalize_exl3_bits(layers[key]["bits"]),
+                    _normalize_exl3_bits(layers[kv]["bits"]),
+                )
+                added[base + ".fused_qkv_a_proj"] = {"bits": bits}
+    for key, val in added.items():
+        layers.setdefault(key, val)
+
+
 def _derive_non_routed_from_tensor_storage(
     tensor_storage: Any,
 ) -> dict[str, Any] | None:
@@ -3847,24 +3874,7 @@ def _derive_non_routed_from_tensor_storage(
             codebook = "mul1"
     if not layers:
         return None
-    # vLLM's WeightsMapper stacks q/k/v into one fused qkv_proj layer, so the
-    # prefix that reaches get_quant_method is the fused name. Add it wherever
-    # all three component projections are EXL3-quantized; the per-shard K is
-    # read from each shard's own trellis at load, so the recorded bits value
-    # (the max of the three) is only the config-level default.
-    fused_added: dict[str, dict[str, Any]] = {}
-    for key in list(layers.keys()):
-        m = re.search(r"^(.*)\.q_proj$", key)
-        if not m:
-            continue
-        base = m.group(1)
-        if f"{base}.k_proj" in layers and f"{base}.v_proj" in layers:
-            fused = f"{base}.qkv_proj"
-            max_bits = max(
-                _normalize_exl3_bits(layers[f"{base}.{p}"]["bits"]) for p in ("q_proj", "k_proj", "v_proj")
-            )
-            fused_added[fused] = {"bits": max_bits}
-    layers.update(fused_added)
+    _ensure_fused_projection_coverage(layers)
     return {"layers": layers, "codebook": codebook or "mcg"}
 
 
@@ -3956,6 +3966,8 @@ class Exl3Config(QuantizationConfig):
         # Optional row-wise trellis embedding table in exllamav3's n-gram format
         # (Qwen3.8-Flash-Next PLE), e.g. {"bits": 5, "num_shards": 128,
         # "rows_per_shard": 2500012, "num_heads": 16, "modules": ["ngram_embedding"]}.
+        if isinstance(self.non_routed_exl3.get("layers"), dict):
+            _ensure_fused_projection_coverage(self.non_routed_exl3["layers"])
         raw_ngram = kwargs.pop("ngram_embedding", None) or {}
         self.ngram_embedding: dict[str, Any] = dict(raw_ngram) if raw_ngram else {}
         if self.ngram_embedding:
@@ -4029,13 +4041,32 @@ class Exl3Config(QuantizationConfig):
             return self.layer_bits[idx]
         return self.layer_bits.get(str(idx), self.bits)
 
+    def _non_routed_layer_key(self, prefix: str) -> str | None:
+        """Ledger key for a non-routed prefix (handles .mtp_block. + tail match)."""
+        if not self.non_routed_exl3:
+            return None
+        layers = self.non_routed_exl3.get("layers", {})
+        if not isinstance(layers, dict) or not layers:
+            return None
+        cands = [str(prefix)]
+        if ".mtp_block." in cands[0]:
+            cands.append(cands[0].replace(".mtp_block.", "."))
+        for cand in cands:
+            if cand in layers:
+                return cand
+        for key in layers:
+            skey = str(key)
+            for cand in cands:
+                if skey == cand or skey.endswith("." + cand):
+                    return skey
+        return None
+
     def _matches_non_routed_exl3(self, prefix: str) -> bool:
         """Check if prefix matches non_routed_exl3: either layers dict keys or modules list."""
         if not self.non_routed_exl3:
             return False
         # Check if prefix is a key in the layers dict
-        layers = self.non_routed_exl3.get("layers", {})
-        if layers and prefix in layers:
+        if self._non_routed_layer_key(prefix) is not None:
             return True
         # Fall back to suffix matching on modules list
         modules = self.non_routed_exl3.get("modules", [])
@@ -4048,9 +4079,9 @@ class Exl3Config(QuantizationConfig):
         if not self.non_routed_exl3:
             return self.bits
         # Check layers dict first
-        layers = self.non_routed_exl3.get("layers", {})
-        if layers and prefix in layers:
-            layer_cfg = layers[prefix]
+        key = self._non_routed_layer_key(prefix)
+        if key is not None:
+            layer_cfg = self.non_routed_exl3.get("layers", {}).get(key, {})
             if "bits" in layer_cfg:
                 return _normalize_exl3_bits(layer_cfg["bits"])
             return _normalize_exl3_bits(self.non_routed_exl3.get("bits", self.bits))
@@ -4074,9 +4105,9 @@ class Exl3Config(QuantizationConfig):
         """Get bf16 shard indices for a non_routed_exl3 layer from the layers dict."""
         if not self.non_routed_exl3:
             return []
-        layers = self.non_routed_exl3.get("layers", {})
-        if layers and prefix in layers:
-            layer_cfg = layers[prefix]
+        key = self._non_routed_layer_key(prefix)
+        if key is not None:
+            layer_cfg = self.non_routed_exl3.get("layers", {}).get(key, {})
             return list(layer_cfg.get("bf16_shards", []))
         return []
 

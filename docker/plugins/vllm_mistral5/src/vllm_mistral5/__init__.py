@@ -27,6 +27,15 @@ def register() -> None:
         plugin_logger.setLevel(vllm_logger.level)
         plugin_logger.propagate = False
 
+    from vllm_mistral5._arch_gate import is_served_architecture
+    from vllm_mistral5.pack_config import _PACK_MODEL_TYPE, _PACK_TEXT_MODEL_TYPE
+
+    if is_served_architecture(
+        ("mistral5", "mistral5_mtp", _PACK_MODEL_TYPE, _PACK_TEXT_MODEL_TYPE),
+        ("Mistral5",),
+    ) is False:
+        return
+
     from vllm_mistral5.patches import apply_patches
 
     apply_patches()

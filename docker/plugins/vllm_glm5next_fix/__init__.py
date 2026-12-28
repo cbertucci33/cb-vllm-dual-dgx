@@ -27,6 +27,13 @@ def register() -> None:
         plugin_logger.setLevel(vllm_logger.level)
         plugin_logger.propagate = False
 
+    from vllm_glm5next_fix._arch_gate import is_served_architecture
+
+    if is_served_architecture(
+        ("glm5_next", "glm5_next_text", "glm5next"), ("Glm5Next",)
+    ) is False:
+        return
+
     try:
         import vllm.models.glm5next.common.kda as kda
     except ImportError:  # model absent from this build
