@@ -20,29 +20,19 @@ _ENV_KEY = "VLLM_SERVED_ARCH_INFO"
 
 def _model_path_from_argv() -> str | None:
     argv = list(sys.argv)
-    if "serve" not in argv:
-        return None
-    start = argv.index("serve") + 1
     candidates: list[str] = []
-    expect_model = False
-    for token in argv[start:]:
-        if expect_model:
-            candidates.append(token)
-            expect_model = False
-            continue
-        if token in ("--model", "--model-path"):
-            expect_model = True
-            continue
-        if token.startswith("--model="):
+    for i, token in enumerate(argv):
+        if token in ("--model", "--model-path") and i + 1 < len(argv):
+            candidates.append(argv[i + 1])
+        elif token.startswith("--model=") or token.startswith("--model-path="):
             candidates.append(token.split("=", 1)[1])
-            continue
-        if token.startswith("-"):
-            continue
-        candidates.append(token)
+        elif not token.startswith("-") and i > 0:
+            candidates.append(token)
     for cand in candidates:
         path = Path(cand)
         if path.is_dir() and (
-            (path / "config.json").is_file() or (path / "params.json").is_file()
+            (path / "config.json").is_file()
+            or (path / "params.json").is_file()
         ):
             return str(path)
     return None
@@ -89,6 +79,32 @@ def _read_markers(model_path: str) -> dict[str, list[str]] | None:
     return {"model_types": model_types, "architectures": architectures}
 
 
+def _markers_from_vllm_config() -> dict[str, list[str]] | None:
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+        if cfg is None or getattr(cfg, "model_config", None) is None:
+            return None
+        hf = cfg.model_config.hf_config
+        types: list[str] = []
+        archs: list[str] = []
+        for target in (hf, getattr(hf, "text_config", None)):
+            if target is None:
+                continue
+            mt = getattr(target, "model_type", None)
+            if isinstance(mt, str):
+                types.append(mt)
+            for arch in getattr(target, "architectures", None) or []:
+                if isinstance(arch, str):
+                    archs.append(arch)
+        if not types and not archs:
+            return None
+        return {"model_types": types, "architectures": archs}
+    except Exception:
+        return None
+
+
 def serving_info() -> dict[str, list[str]] | None:
     raw = os.environ.get(_ENV_KEY)
     if raw:
@@ -96,6 +112,10 @@ def serving_info() -> dict[str, list[str]] | None:
             return json.loads(raw)
         except Exception:
             pass
+    info = _markers_from_vllm_config()
+    if info is not None:
+        os.environ[_ENV_KEY] = json.dumps(info)
+        return info
     model_path = _model_path_from_argv()
     info = _read_markers(model_path) if model_path else None
     if info is not None:

@@ -3,8 +3,6 @@
 
 import logging
 
-from .patch import patch_attention_module
-
 __all__ = ["register", "patch_attention_module"]
 
 _registered = False
@@ -31,12 +29,14 @@ def register() -> None:
 
     if is_served_architecture(
         ("glm5_next", "glm5_next_text", "glm5next"), ("Glm5Next",)
-    ) is False:
+    ) is not True:
         return
 
     try:
         import vllm.models.glm5next.common.kda as kda
     except ImportError:  # model absent from this build
         return
+
+    from vllm_glm5next_fix.patch import patch_attention_module
 
     patch_attention_module(kda)

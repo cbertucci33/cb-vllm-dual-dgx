@@ -21,7 +21,7 @@ def register() -> None:
 
     if is_served_architecture(
         ("ernie5_5_moe", "ernie5_5_moe_mtp"), ("Ernie5_5",)
-    ) is False:
+    ) is not True:
         return
 
     # vLLM configures only the `vllm` logger; share its handlers so the

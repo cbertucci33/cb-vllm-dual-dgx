@@ -3808,9 +3808,18 @@ def _prefix_has_suffix(prefix: str, suffix: str) -> bool:
     return prefix == suffix or prefix.endswith("." + suffix)
 
 
-def _ensure_fused_projection_coverage(layers: dict[str, Any]) -> None:
+def _ensure_fused_projection_coverage(
+    layers: dict[str, Any], default_bits: int | float = 4
+) -> None:
     """Add fused qkv / MLA pair coverage entries implied by a pack ledger."""
     added: dict[str, dict[str, Any]] = {}
+
+    def _entry_bits(key: str) -> int | float:
+        entry = layers.get(key)
+        if not isinstance(entry, dict) or "bits" not in entry:
+            return _normalize_exl3_bits(default_bits)
+        return _normalize_exl3_bits(entry["bits"])
+
     for key in list(layers.keys()):
         key = str(key)
         m = re.search(r"^(.*)\.q_proj$", key)
@@ -3818,7 +3827,7 @@ def _ensure_fused_projection_coverage(layers: dict[str, Any]) -> None:
             base = m.group(1)
             if f"{base}.k_proj" in layers and f"{base}.v_proj" in layers:
                 bits = max(
-                    _normalize_exl3_bits(layers[f"{base}.{p}"]["bits"])
+                    _entry_bits(f"{base}.{p}")
                     for p in ("q_proj", "k_proj", "v_proj")
                 )
                 added[f"{base}.qkv_proj"] = {"bits": bits}
@@ -3826,10 +3835,7 @@ def _ensure_fused_projection_coverage(layers: dict[str, Any]) -> None:
             base = key[: -len(".q_a_proj")]
             kv = base + ".kv_a_proj_with_mqa"
             if kv in layers:
-                bits = max(
-                    _normalize_exl3_bits(layers[key]["bits"]),
-                    _normalize_exl3_bits(layers[kv]["bits"]),
-                )
+                bits = max(_entry_bits(key), _entry_bits(kv))
                 added[base + ".fused_qkv_a_proj"] = {"bits": bits}
     for key, val in added.items():
         layers.setdefault(key, val)
@@ -3902,6 +3908,38 @@ def _read_sidecar_tensor_storage() -> Any:
 
 
 @register_quantization_config("exl3")
+def _native_pack_ledger_sources(prefix: str) -> list[str] | None:
+    """Native-pack target prefix -> native ledger prefixes (Mistral 5 layout)."""
+    if prefix == "lm_head":
+        return ["lm_head"]
+    match = re.match(r"^model\.layers\.(\d+)\.(.+)$", prefix)
+    if match is None:
+        return None
+    block, rest = match.groups()
+    native = f"model.language_model.layers.{block}."
+    table = {
+        "self_attn.wqkv_gate": ["mixer.q_proj", "mixer.k_proj", "mixer.v_proj", "mixer.o_gate_proj"],
+        "self_attn.o_proj": ["mixer.o_proj"],
+        "self_attn.conv1d": ["mixer.conv1d"],
+        "self_attn.w_decay_beta": ["mixer.decay_proj", "mixer.beta_proj"],
+        "self_attn.qkv_proj": ["mixer.q_proj", "mixer.k_proj", "mixer.v_proj"],
+        "mlp.w1": ["ffn.w1"],
+        "mlp.w2": ["ffn.w2"],
+        "mlp.shared_experts.w1": ["ffn.shared_w1"],
+        "mlp.shared_experts.w2": ["ffn.shared_w2"],
+        "mlp.routed_expert_down_proj": ["ffn.routed_expert_down_proj"],
+        "mlp.routed_expert_up_proj": ["ffn.routed_expert_up_proj"],
+        "self_attn.indexer.wk_weights_proj": [
+            "mixer.indexer_wk",
+            "mixer.indexer_weights_proj",
+        ],
+        "self_attn.indexer.wq_b": ["mixer.indexer_wq_b"],
+    }
+    if rest in table:
+        return [native + name for name in table[rest]]
+    return [native + rest.replace("self_attn.", "mixer.", 1)]
+
+
 class Exl3Config(QuantizationConfig):
     """Routed-experts-only EXL3/MCG. Dense / shared / attention stay native."""
 
@@ -3967,7 +4005,10 @@ class Exl3Config(QuantizationConfig):
         # (Qwen3.8-Flash-Next PLE), e.g. {"bits": 5, "num_shards": 128,
         # "rows_per_shard": 2500012, "num_heads": 16, "modules": ["ngram_embedding"]}.
         if isinstance(self.non_routed_exl3.get("layers"), dict):
-            _ensure_fused_projection_coverage(self.non_routed_exl3["layers"])
+            _ensure_fused_projection_coverage(
+                self.non_routed_exl3["layers"],
+                self.non_routed_exl3.get("bits", self.bits),
+            )
         raw_ngram = kwargs.pop("ngram_embedding", None) or {}
         self.ngram_embedding: dict[str, Any] = dict(raw_ngram) if raw_ngram else {}
         if self.ngram_embedding:
@@ -4068,6 +4109,11 @@ class Exl3Config(QuantizationConfig):
         # Check if prefix is a key in the layers dict
         if self._non_routed_layer_key(prefix) is not None:
             return True
+        srcs = _native_pack_ledger_sources(prefix)
+        if srcs:
+            layers = self.non_routed_exl3.get("layers", {}) or {}
+            if any(src in layers for src in srcs):
+                return True
         # Fall back to suffix matching on modules list
         modules = self.non_routed_exl3.get("modules", [])
         if not modules:
@@ -4085,6 +4131,12 @@ class Exl3Config(QuantizationConfig):
             if "bits" in layer_cfg:
                 return _normalize_exl3_bits(layer_cfg["bits"])
             return _normalize_exl3_bits(self.non_routed_exl3.get("bits", self.bits))
+        srcs = _native_pack_ledger_sources(prefix) or []
+        layers = self.non_routed_exl3.get("layers", {}) or {}
+        for src in srcs:
+            entry = layers.get(src)
+            if isinstance(entry, dict) and "bits" in entry:
+                return _normalize_exl3_bits(entry["bits"])
         # Fall back to suffix matching
         modules = self.non_routed_exl3.get("modules", [])
         matched_suffix = None

@@ -224,63 +224,6 @@ def configure_native_pack_mtp_quant(
     layers.setdefault("model.eagle_linear", {"bits": bits})
 
 
-def _is_native_pack_exl3_config(cfg: Any) -> bool:
-    """Only apply the native-pack ledger bridge to this pack's own config."""
-    nr = getattr(cfg, "non_routed_exl3", None)
-    layers = nr.get("layers") if isinstance(nr, dict) else None
-    if not isinstance(layers, dict):
-        return False
-    return any(str(k).startswith("model.language_model.layers.") for k in layers)
-
-
-def _install_exl3_prefix_bridge() -> None:
-    """Teach Exl3Config to resolve native-pack module prefixes.
-
-    The exl3 ledger is keyed by the pack's native names (mixer/ffn), while
-    vLLM queries with the target module prefixes (self_attn/mlp, fused
-    wqkv_gate/qkv_proj).  Translate through the pack weight bridge.
-    """
-    try:
-        import vllm_exl3.exl3 as ex
-    except ImportError:
-        return
-    cls = ex.Exl3Config
-    if getattr(cls, "_mistral5_pack_bridge", False):
-        return
-
-    from vllm_mistral5.pack_weights import native_pack_ledger_sources
-
-    orig_match = cls._matches_non_routed_exl3
-    orig_bits = cls._bits_for_non_routed
-
-    def matches(self: Any, prefix: str) -> bool:
-        if orig_match(self, prefix):
-            return True
-        if not _is_native_pack_exl3_config(self):
-            return False
-        sources = native_pack_ledger_sources(prefix)
-        if not sources:
-            return False
-        layers = (self.non_routed_exl3 or {}).get("layers", {})
-        return any(source in layers for source in sources)
-
-    def bits_for(self: Any, prefix: str) -> Any:
-        if not _is_native_pack_exl3_config(self):
-            return orig_bits(self, prefix)
-        layers = (self.non_routed_exl3 or {}).get("layers", {})
-        for source in native_pack_ledger_sources(prefix) or []:
-            entry = layers.get(source)
-            if entry is not None and "bits" in entry:
-                return entry["bits"]
-        return orig_bits(self, prefix)
-
-    matches._mistral5_pack_bridge = True  # type: ignore[attr-defined]
-    bits_for._mistral5_pack_bridge = True  # type: ignore[attr-defined]
-    cls._matches_non_routed_exl3 = matches
-    cls._bits_for_non_routed = bits_for
-    cls._mistral5_pack_bridge = True
-
-
 def install() -> None:
     """Register the native pack config with vLLM's config registry."""
     import vllm.transformers_utils.config as config_mod
@@ -298,4 +241,3 @@ def install() -> None:
 
     config_cls.model_type = _PACK_MODEL_TYPE
     AutoConfig.register(_PACK_MODEL_TYPE, config_cls, exist_ok=True)
-    _install_exl3_prefix_bridge()

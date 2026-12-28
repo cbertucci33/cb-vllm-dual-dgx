@@ -33,7 +33,7 @@ def register() -> None:
     if is_served_architecture(
         ("mistral5", "mistral5_mtp", _PACK_MODEL_TYPE, _PACK_TEXT_MODEL_TYPE),
         ("Mistral5",),
-    ) is False:
+    ) is not True:
         return
 
     from vllm_mistral5.patches import apply_patches

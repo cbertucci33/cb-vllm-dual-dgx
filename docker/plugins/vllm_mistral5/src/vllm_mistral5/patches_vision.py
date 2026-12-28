@@ -15,10 +15,7 @@ ca8a384c54 without editing vLLM core:
   so its upstream diff is docstring-only and needs no runtime hook.
 """
 
-import importlib
 import logging
-import sys
-import types
 
 logger = logging.getLogger("vllm_mistral5")
 
@@ -71,58 +68,6 @@ def _patch_pixtral_processing_info() -> None:
     setattr(info_cls, _PATCHED_FLAG, True)
 
 
-def _ensure_legacy_multimodal_import_path() -> None:
-    """Keep the deprecated multimodal module name importable.
-
-    Core ``processors/pixtral.py`` imports ``ImageEncoder`` from
-    ``mistral_common.tokens.tokenizers.multimodal`` while upstream moved that
-    import to ``mistral_common.tokens.tokenizers.image``. Current
-    mistral_common releases ship the legacy module as a re-export shim, so
-    nothing is changed there. If a future release removes it, register a
-    module alias exposing the canonical attributes.
-    """
-    try:
-        image_mod = importlib.import_module(
-            "mistral_common.tokens.tokenizers.image"
-        )
-    except ImportError:
-        logger.debug(
-            "mistral_common image module unavailable; "
-            "skipping legacy import shim"
-        )
-        return
-
-    if not hasattr(image_mod, "ImageEncoder"):
-        logger.debug(
-            "mistral_common image module has no ImageEncoder; "
-            "skipping legacy import shim"
-        )
-        return
-
-    legacy_name = "mistral_common.tokens.tokenizers.multimodal"
-    try:
-        legacy_mod = importlib.import_module(legacy_name)
-    except ModuleNotFoundError:
-        legacy_mod = types.ModuleType(legacy_name)
-        legacy_mod.__doc__ = (
-            "Compatibility alias for mistral_common.tokens.tokenizers.image"
-        )
-
-        def __getattr__(name: str, _module=image_mod):
-            return getattr(_module, name)
-
-        legacy_mod.__getattr__ = __getattr__  # type: ignore[attr-defined]
-        sys.modules[legacy_name] = legacy_mod
-        parent_name, _, child_name = legacy_name.rpartition(".")
-        parent_mod = importlib.import_module(parent_name)
-        setattr(parent_mod, child_name, legacy_mod)
-        logger.debug("installed mistral_common legacy multimodal alias")
-    else:
-        if not hasattr(legacy_mod, "ImageEncoder"):
-            legacy_mod.ImageEncoder = image_mod.ImageEncoder
-
-
 def apply() -> None:
     """Install all Mistral 5 vision hooks; safe to call repeatedly."""
     _patch_pixtral_processing_info()
-    _ensure_legacy_multimodal_import_path()

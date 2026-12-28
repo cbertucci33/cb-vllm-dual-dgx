@@ -41,36 +41,32 @@ def _patch_quantization() -> None:
 
 
 def _patch_deep_gemm_support() -> None:
-    """Treat SM121 as DeepGEMM-capable inside the Mistral 5 indexer only."""
+    """Allow SM121 DeepGEMM in the Mistral 5 indexer; keep env/JIT checks."""
+    import functools
+
     from vllm.platforms import current_platform
     from vllm_mistral5.models.mistral5.nvidia import indexer as indexer_mod
 
     if getattr(indexer_mod, "_mistral5_deep_gemm_unlocked", False):
         return
 
-    def support_deep_gemm() -> bool:
-        return (
-            current_platform.is_device_capability(90)
-            or current_platform.is_device_capability_family(100)
-            or current_platform.is_device_capability_family(120)
+    from vllm.utils import deep_gemm as dg
+
+    @functools.cache
+    def is_deep_gemm_supported() -> bool:
+        arch_ok = bool(current_platform.support_deep_gemm()) or (
+            current_platform.is_device_capability(121)
         )
+        if not (arch_ok and dg.envs.VLLM_USE_DEEP_GEMM and dg.has_deep_gemm()):
+            return False
+        nvcc = dg._deep_gemm_nvcc_path()
+        if nvcc is None:
+            return False
+        version = dg._nvcc_version(nvcc)
+        return not (version is not None and version < (12, 9))
 
-    indexer_mod.is_deep_gemm_supported = support_deep_gemm
+    indexer_mod.is_deep_gemm_supported = is_deep_gemm_supported
     indexer_mod._mistral5_deep_gemm_unlocked = True
-
-
-def _patch_ll_bf16_splitk() -> None:
-    """Install the fixed Cute-DSL split-K BF16 kernel (upstream sync fix)."""
-    try:
-        import vllm.model_executor.kernels.linear.cute_dsl._ll_bf16_splitk as core
-    except ImportError:
-        return
-    if getattr(core, "_mistral5_fixed", False):
-        return
-    from vllm_mistral5.vendor import ll_bf16_splitk as fixed
-
-    core.LLBf16SplitK = fixed.LLBf16SplitK
-    core._mistral5_fixed = True
 
 
 def apply_patches() -> None:
@@ -81,7 +77,6 @@ def apply_patches() -> None:
     _patch_model_registry()
     _patch_quantization()
     _patch_deep_gemm_support()
-    _patch_ll_bf16_splitk()
 
     from vllm_mistral5 import patches_config, patches_moe, patches_vision
 

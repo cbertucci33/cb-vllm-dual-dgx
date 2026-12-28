@@ -61,6 +61,13 @@ RUN uv pip install --python /opt/venv/bin/python \
     "setuptools-scm>=8" "setuptools-rust>=1.9.0" wheel "jinja2>=3.1.6" regex build \
     "protobuf>=5.29.6"
 
+# Core kernel fixes ported from eugr updates (generic, not model plugins)
+COPY docker/patches/eugr/patch_vllm_ll_bf16_splitk.py /tmp/patch_vllm_ll_bf16_splitk.py
+COPY docker/patches/eugr/_fixed_ll_bf16_splitk.py /tmp/_fixed_ll_bf16_splitk.py
+COPY docker/patches/eugr/patch_vllm_marlin_mxfp4_prep.py /tmp/patch_vllm_marlin_mxfp4_prep.py
+RUN /opt/venv/bin/python /tmp/patch_vllm_ll_bf16_splitk.py /w/vllm && \
+    /opt/venv/bin/python /tmp/patch_vllm_marlin_mxfp4_prep.py /w/vllm
+
 # vLLM from our patched 0.35 tree
 RUN cd /w/vllm && VLLM_TARGET_DEVICE=cuda VLLM_USE_PRECOMPILED=0 \
     uv pip install --python /opt/venv/bin/python --no-build-isolation --reinstall-package vllm -v .
@@ -92,7 +99,7 @@ import torch, vllm, flashinfer, importlib.util
 print("torch", torch.__version__)
 print("vllm", vllm.__version__)
 print("flashinfer", flashinfer.__version__)
-import vllm_mistral5  # noqa: F401
+import vllm_mistral5, vllm_exl3, vllm_glm5next_fix, vllm_ernie  # noqa: F401
 from importlib.metadata import entry_points
 print("plugins:", sorted(ep.value for ep in entry_points(group="vllm.general_plugins")))
 print("b12x package:", importlib.util.find_spec("b12x") is not None)
