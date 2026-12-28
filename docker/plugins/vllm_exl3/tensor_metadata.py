@@ -1,9 +1,22 @@
-# SPDX-License-Identifier: Apache-2.0
-"""Compatibility shim: no external tensor metadata provider is installed."""
+"""Scoped checkpoint metadata input for constructor-only EXL3 storage planning.
 
-from __future__ import annotations
+The provider owns identity/bounds validation. This module does not open files,
+materialize tensors, choose EP ownership, or set a quantization K.
+"""
+from contextlib import contextmanager
+from contextvars import ContextVar
 
+_provider = ContextVar("exl3_tensor_metadata_provider", default=None)
 
 def current_tensor_metadata_provider():
-    """Return the active metadata provider, or None to use header prescan."""
-    return None
+    return _provider.get()
+
+@contextmanager
+def tensor_metadata_scope(provider):
+    if not callable(provider):
+        raise TypeError("tensor metadata provider must be callable")
+    token = _provider.set(provider)
+    try:
+        yield
+    finally:
+        _provider.reset(token)
