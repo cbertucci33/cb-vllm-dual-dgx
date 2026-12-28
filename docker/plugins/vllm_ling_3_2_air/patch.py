@@ -99,18 +99,26 @@ def apply() -> None:
     if not getattr(orig_load, "_ling_exl3_conv", False):
 
         def load_weights(self, weights):
+            param_names = {
+                n for n, _ in self.named_parameters(remove_duplicate=False)
+            }
+
             def transformed():
                 for name, weight in weights:
                     if name.endswith(".self_attn.conv1d.weight"):
                         rows = getattr(weight, "shape", [0])[0]
-                        if weight.dim() >= 2 and rows % 3 == 0:
-                            base = name[: -len("conv1d.weight")]
+                        base = name[: -len("conv1d.weight")]
+                        targets = (
+                            base + "q_conv1d.weight",
+                            base + "k_conv1d.weight",
+                            base + "v_conv1d.weight",
+                        )
+                        if (
+                            weight.dim() >= 2
+                            and rows % 3 == 0
+                            and all(t in param_names for t in targets)
+                        ):
                             third = rows // 3
-                            targets = (
-                                base + "q_conv1d.weight",
-                                base + "k_conv1d.weight",
-                                base + "v_conv1d.weight",
-                            )
                             yield from zip(
                                 targets, weight.split(third, dim=0)
                             )

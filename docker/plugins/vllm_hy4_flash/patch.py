@@ -17,6 +17,7 @@ from vllm.model_executor.models.utils import is_pp_missing_parameter
 from vllm.models.hy_v4.dfly_config import _validate_dfly_quantization
 from vllm.models.hy_v4.weight_utils import HYV4_WEIGHTS_MAPPER
 from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+from vllm.v1.worker.gpu.spec_decode.dfly.config import DFlySpeculatorConfig
 
 _APPLIED = False
 
@@ -190,8 +191,11 @@ def _patched_adapt_draft_model_config(cls, spec) -> None:
     if str(target.dtype) != "torch.bfloat16":
         raise ValueError("DFly requires a BF16 target dtype")
     checkpoint_quantized = target.quantization in ("fp8", "compressed-tensors")
+    exl3_quantized = target.quantization == "exl3"
     if checkpoint_quantized:
         _validate_dfly_quantization(target.model_arch_config.quantization_config)
+    elif exl3_quantized:
+        _validate_dfly_exl3_target(target)
     elif target.quantization is not None:
         from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
         from vllm.model_executor.layers.quantization.utils.quant_utils import (
@@ -209,13 +213,16 @@ def _patched_adapt_draft_model_config(cls, spec) -> None:
                 "blockwise FP8 checkpoints, or online MoE-only fp8_per_block "
                 "quantization"
             )
-    if checkpoint_quantized:
+    if checkpoint_quantized or exl3_quantized:
         if draft.quantization != target.quantization or spec.quantization not in (
             None,
             target.quantization,
         ):
             raise ValueError("DFly must use the checkpoint's quantization")
-        _validate_dfly_quantization(draft.model_arch_config.quantization_config)
+        if checkpoint_quantized:
+            _validate_dfly_quantization(draft.model_arch_config.quantization_config)
+        else:
+            _validate_dfly_exl3_target(draft)
     elif draft.quantization is not None or spec.quantization is not None:
         raise ValueError("DFly does not support quantized draft weights")
     parallel = spec.target_parallel_config
@@ -263,7 +270,7 @@ def _patched_adapt_draft_model_config(cls, spec) -> None:
     if len(set(config.target_kv_layers)) != config.num_hidden_layers:
         raise ValueError("DFly requires distinct target KV layers")
     config.target_index_layer = indices
-    super().adapt_draft_model_config(spec)
+    DFlySpeculatorConfig.adapt_draft_model_config(spec)
 
 
 def apply() -> None:
