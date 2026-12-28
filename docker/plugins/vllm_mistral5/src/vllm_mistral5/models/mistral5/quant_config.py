@@ -17,11 +17,27 @@ from vllm.model_executor.layers.quantization.modelopt import build_linear_method
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
 
+def optional_linear_quant_config(quant_config: Any) -> Any:
+    """Quant config for linears that Mistral's own pack keeps in BF16.
+
+    The MXFP8 Mistral5 pack leaves GDP attention projections and the latent MoE
+    projections unquantized, so Mistral5QuantConfig opts out; external quant
+    methods (e.g. EXL3) receive the config and may quantize them by prefix.
+    """
+    if quant_config is None or getattr(
+        quant_config, "keeps_optional_linears_bf16", False
+    ):
+        return None
+    return quant_config
+
+
 class Mistral5QuantConfig(QuantizationConfig):
     """Packed MXFP4 routed experts, with the other linears in MXFP8 or BF16.
 
     Linears that checkpoints never quantize are built without a quant config.
     """
+
+    keeps_optional_linears_bf16 = True
 
     def __init__(self, mxfp8_linears: bool) -> None:
         super().__init__()

@@ -58,6 +58,9 @@ from vllm_mistral5.models.mistral5.nvidia.gdp_log_decay import (
     bounded_log_decay,
 )
 from vllm_mistral5.models.mistral5.nvidia.sp_residual import call_row_parallel
+from vllm_mistral5.models.mistral5.quant_config import (
+    optional_linear_quant_config,
+)
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops import (
     chunk_gated_delta_rule,
@@ -727,11 +730,12 @@ class MistralGDPAttention(GatedDeltaNetAttention):
 
         # q, k, v and the output gate read the same input, and so do the decay and
         # beta logits: one GEMM per group quantizes and reads the input once.
+        optional_quant = optional_linear_quant_config(vllm_config.quant_config)
         self.wqkv_gate = MergedColumnParallelLinear(
             hidden_size,
             [self.q_dim, self.k_dim, self.v_dim, self.output_dim],
             bias=False,
-            quant_config=None,
+            quant_config=optional_quant,
             prefix=f"{prefix}.wqkv_gate",
         )
         # Per-head decay/beta projections stay BF16: a few dozen outputs per rank
@@ -764,7 +768,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             bias=False,
             input_is_parallel=True,
             reduce_results=reduce_results,
-            quant_config=None,
+            quant_config=optional_quant,
             prefix=f"{prefix}.o_proj",
         )
 

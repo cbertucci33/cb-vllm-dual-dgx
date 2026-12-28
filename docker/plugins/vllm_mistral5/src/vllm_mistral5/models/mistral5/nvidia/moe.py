@@ -32,6 +32,9 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm_mistral5.models.mistral5.nvidia.mlp import ClampedReLU2FeedForward
 from vllm_mistral5.models.mistral5.nvidia.sp_residual import local_router_logits
 from vllm_mistral5.models.mistral5.nvidia.wide_residual import WideResidualReadout
+from vllm_mistral5.models.mistral5.quant_config import (
+    optional_linear_quant_config,
+)
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -275,11 +278,12 @@ class MistralLatentMoE(nn.Module):
             if getattr(config, "use_load_balancing_bias", True)
             else None
         )
+        optional_quant = optional_linear_quant_config(quant_config)
         self.routed_expert_down_proj = ReplicatedLinear(
             hidden_size,
             latent_size,
             bias=False,
-            quant_config=None,
+            quant_config=optional_quant,
             prefix=f"{prefix}.routed_expert_down_proj",
         )
         self.routed_expert_norm = RMSNorm(latent_size, eps=config.rms_norm_eps)
@@ -287,7 +291,7 @@ class MistralLatentMoE(nn.Module):
             latent_size,
             hidden_size,
             bias=False,
-            quant_config=None,
+            quant_config=optional_quant,
             prefix=f"{prefix}.routed_expert_up_proj",
         )
 
