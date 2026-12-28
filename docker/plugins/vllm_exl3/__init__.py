@@ -27,3 +27,7 @@ def register() -> None:
     # Importing exl3 registers the ``exl3`` quantization method and its
     # loader/kernel hooks with vLLM.
     import vllm_exl3.exl3  # noqa: F401
+
+    from vllm_exl3.compat import install as _install_compat
+
+    _install_compat()

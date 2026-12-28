@@ -224,6 +224,15 @@ def configure_native_pack_mtp_quant(
     layers.setdefault("model.eagle_linear", {"bits": bits})
 
 
+def _is_native_pack_exl3_config(cfg: Any) -> bool:
+    """Only apply the native-pack ledger bridge to this pack's own config."""
+    nr = getattr(cfg, "non_routed_exl3", None)
+    layers = nr.get("layers") if isinstance(nr, dict) else None
+    if not isinstance(layers, dict):
+        return False
+    return any(str(k).startswith("model.language_model.layers.") for k in layers)
+
+
 def _install_exl3_prefix_bridge() -> None:
     """Teach Exl3Config to resolve native-pack module prefixes.
 
@@ -247,6 +256,8 @@ def _install_exl3_prefix_bridge() -> None:
     def matches(self: Any, prefix: str) -> bool:
         if orig_match(self, prefix):
             return True
+        if not _is_native_pack_exl3_config(self):
+            return False
         sources = native_pack_ledger_sources(prefix)
         if not sources:
             return False
@@ -254,6 +265,8 @@ def _install_exl3_prefix_bridge() -> None:
         return any(source in layers for source in sources)
 
     def bits_for(self: Any, prefix: str) -> Any:
+        if not _is_native_pack_exl3_config(self):
+            return orig_bits(self, prefix)
         layers = (self.non_routed_exl3 or {}).get("layers", {})
         for source in native_pack_ledger_sources(prefix) or []:
             entry = layers.get(source)
