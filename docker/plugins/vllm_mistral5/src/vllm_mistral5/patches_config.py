@@ -561,30 +561,49 @@ def _install_model_config_hook() -> None:
         mc.register_model_config(architecture, Mistral5ForCausalLMConfig)
 
 
+_MISTRAL5_ORIGINAL_HF_CONFIG_OVERRIDE: Any = None
+
+
+def _mistral5_hf_config_override(
+    hf_config: Any, transformers_mtp_overrides: Any = None
+):
+    """Picklable Mistral 5 draft-config dispatch for spawned worker processes."""
+    if transformers_mtp_overrides is None:
+        text_config = getattr(hf_config, "text_config", hf_config)
+        if getattr(text_config, "model_type", None) == "mistral5" and getattr(
+            text_config, "mtp_config", None
+        ):
+            return get_mistral5_mtp_config(text_config)
+    original = _MISTRAL5_ORIGINAL_HF_CONFIG_OVERRIDE
+    if original is None:
+        import vllm.config.speculative as spec_mod
+
+        current = spec_mod.SpeculativeConfig.hf_config_override
+        if current is _mistral5_hf_config_override:
+            raise RuntimeError(
+                "vllm_mistral5 hf_config_override called before plugin registration"
+            )
+        original = current
+    return original(hf_config, transformers_mtp_overrides)
+
+
+_mistral5_hf_config_override._mistral5_wrapped = True  # type: ignore[attr-defined]
+
+
 def _install_speculative_mtp_hook() -> None:
     """Dispatch Mistral 5 checkpoints with an MTP block to the MTP draft."""
     import vllm.config.speculative as spec_mod
+    global _MISTRAL5_ORIGINAL_HF_CONFIG_OVERRIDE
 
     speculative_config = spec_mod.SpeculativeConfig
     original = speculative_config.hf_config_override
     if getattr(original, "_mistral5_wrapped", False):
         return
 
-    def hf_config_override(hf_config: Any, transformers_mtp_overrides: Any = None):
-        if transformers_mtp_overrides is None:
-            text_config = getattr(hf_config, "text_config", hf_config)
-            if getattr(text_config, "model_type", None) == "mistral5" and getattr(
-                text_config, "mtp_config", None
-            ):
-                from vllm.transformers_utils.configs.mistral import (
-                    get_mistral5_mtp_config,
-                )
-
-                return get_mistral5_mtp_config(text_config)
-        return original(hf_config, transformers_mtp_overrides)
-
-    hf_config_override._mistral5_wrapped = True
-    speculative_config.hf_config_override = staticmethod(hf_config_override)
+    _MISTRAL5_ORIGINAL_HF_CONFIG_OVERRIDE = original
+    speculative_config.hf_config_override = staticmethod(
+        _mistral5_hf_config_override
+    )
 
     # The literal is typing-only except for an alias normalization check in
     # SpeculativeConfig.__post_init__; extend it so method="mistral5_mtp"

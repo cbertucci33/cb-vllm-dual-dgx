@@ -115,6 +115,12 @@ print("b12x package:", importlib.util.find_spec("b12x") is not None)
 print("b12x experimental:", importlib.util.find_spec("flashinfer.experimental.b12x") is not None)
 PY
 
+# Plugin gates: architecture isolation + startup/serialization (worker spawn)
+COPY docker/scripts/check_plugin_architecture_gate.py /tmp/check_plugin_architecture_gate.py
+COPY docker/scripts/check_plugin_startup_gate.py /tmp/check_plugin_startup_gate.py
+RUN /opt/venv/bin/python /tmp/check_plugin_architecture_gate.py && \
+    /opt/venv/bin/python /tmp/check_plugin_startup_gate.py
+
 # shrink: drop the wheel cache and build trees (uv cache alone was 29G)
 RUN rm -rf /root/.cache/uv /root/.cache/pip /w/flashinfer /w/vllm /w/exllamav3 /tmp/* && \
     apt-get clean && rm -rf /var/lib/apt/lists/*

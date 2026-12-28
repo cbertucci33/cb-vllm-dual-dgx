@@ -5,7 +5,7 @@
 import dataclasses
 import functools
 import inspect
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 from vllm.logger import init_logger
 
@@ -142,9 +142,42 @@ def _default_bundled_dspark_tokens(spec_config) -> None:
         spec_config.num_speculative_tokens = target.hf_config.dspark_block_size
 
 
+_ERNIE5_ORIGINAL_HF_CONFIG_OVERRIDE: Any = None
+
+
+def _ernie5_spec_hf_config_override(
+    hf_config,
+    transformers_mtp_overrides: dict | None = None,
+):
+    """Picklable ERNIE 5.5 draft-config dispatch for spawned worker processes."""
+    original = _ERNIE5_ORIGINAL_HF_CONFIG_OVERRIDE
+    if original is None:
+        import vllm.config.speculative as spec_mod
+
+        current = spec_mod.SpeculativeConfig.hf_config_override
+        if current is _ernie5_spec_hf_config_override:
+            raise RuntimeError(
+                "vllm_ernie hf_config_override called before plugin registration"
+            )
+        original = current
+    # Every other model must see stock vLLM behaviour here.
+    if not _is_ernie5_config(hf_config):
+        return original(hf_config, transformers_mtp_overrides)
+    if transformers_mtp_overrides is not None:
+        return original(hf_config, transformers_mtp_overrides)
+    return original(_ernie5_hf_config_override(hf_config))
+
+
+_ernie5_spec_hf_config_override._ernie5_wrapped = True  # type: ignore[attr-defined]
+
+
 def _patch_speculative_config() -> None:
     import vllm.config.speculative as spec_mod
     from vllm.config.speculative import SpeculativeConfig
+    global _ERNIE5_ORIGINAL_HF_CONFIG_OVERRIDE
+
+    if getattr(SpeculativeConfig, "_ernie5_spec_patched", False):
+        return
 
     if ERNIE5_MTP_MODEL_TYPE not in get_args(spec_mod.MTPModelTypes):
         spec_mod.MTPModelTypes = Literal[  # type: ignore[misc]
@@ -152,24 +185,10 @@ def _patch_speculative_config() -> None:
         ]
 
     orig_override = SpeculativeConfig.hf_config_override
-
-    def hf_config_override(
-        hf_config,
-        transformers_mtp_overrides: dict | None = None,
-    ):
-        # Every other model must see stock vLLM behaviour here.
-        if not _is_ernie5_config(hf_config):
-            return orig_override(hf_config, transformers_mtp_overrides)
-        if transformers_mtp_overrides is not None:
-            return orig_override(hf_config, transformers_mtp_overrides)
-        return orig_override(_ernie5_hf_config_override(hf_config))
-
-    # compose_draft_hf_overrides hands this function to the draft ModelConfig,
-    # which is pickled to engine-core processes; keep it importable by name.
-    hf_config_override.__module__ = SpeculativeConfig.__module__
-    hf_config_override.__qualname__ = "SpeculativeConfig.hf_config_override"
-    hf_config_override.__wrapped__ = orig_override  # type: ignore[attr-defined]
-    SpeculativeConfig.hf_config_override = staticmethod(hf_config_override)
+    _ERNIE5_ORIGINAL_HF_CONFIG_OVERRIDE = orig_override
+    SpeculativeConfig.hf_config_override = staticmethod(
+        _ernie5_spec_hf_config_override
+    )
 
     orig_update_arch = SpeculativeConfig.update_arch_
 
@@ -189,6 +208,7 @@ def _patch_speculative_config() -> None:
         orig_post_init(self)
 
     SpeculativeConfig.__post_init__ = __post_init__
+    SpeculativeConfig._ernie5_spec_patched = True
 
 
 def _register_parsers() -> None:

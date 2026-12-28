@@ -754,18 +754,31 @@ def _prescan_shape(model_dir: str, shard: str, key: str):
 
 @lru_cache(maxsize=8)
 def _main_stack_num_layers(model_dir: str) -> int | None:
-    """``num_hidden_layers`` of the main stack (DSpark draft layers sit after it)."""
+    """Main-stack decoder-layer count (DSpark/MTP layers sit after it).
+
+    Native packs can omit num_hidden_layers; derive it from layer_types or
+    the hybrid mixer pattern (one mixer symbol per decoder layer).
+    """
     try:
         with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as fh:
             cfg = json.load(fh)
     except Exception:
         return None
     for holder in (cfg.get("text_config") or {}, cfg):
+        if not isinstance(holder, dict):
+            continue
         n = holder.get("num_hidden_layers")
         if isinstance(n, int):
             return n
+        layer_types = holder.get("layer_types")
+        if isinstance(layer_types, list) and layer_types:
+            return len(layer_types)
+        pattern = holder.get("hybrid_layer_pattern")
+        if isinstance(pattern, str):
+            count = sum(1 for ch in pattern if ch in "M*")
+            if count:
+                return count
     return None
-
 
 def _try_prescan_trellis_shapes(
     layer: Any,
@@ -823,34 +836,46 @@ def _try_prescan_trellis_shapes(
         or getattr(layer, "expert_id_offset", None)
         or 0
     )
-    # EP linear placement: local e <-> global offset+e
-    # NemotronH packs store experts under ...mixer.experts (up/down only,
-    # gateless relu2); Qwen3.5/Ornith uses ...mlp.experts; historical layout is ...ffn.experts.
-    base_name = layer_name
-    for cand in EXPERT_CKPT_PREFIX_FAMILIES:
-        if cand in base_name:
-            prefix = f"layers.{layer_id}.{cand}."
-            break
-    else:
-        prefix = f"layers.{layer_id}.ffn.experts."
-    prefixes = []
-    if "mtp.layers." in base_name:
-        prefixes.append(f"mtp.{prefix}")
-    prefixes.append(prefix)
+    # Checkpoint layouts may rename the target submodule (e.g. target
+    # mlp.experts with a native pack's ffn.experts), so try every known family.
+    families = list(EXPERT_CKPT_PREFIX_FAMILIES)
+    layer_prefixes = [f"layers.{layer_id}.{cand}." for cand in families]
+    prefixes: list[str] = []
+    if "mtp.layers." in layer_name:
+        prefixes.extend(f"mtp.{p}" for p in layer_prefixes)
+    prefixes.extend(layer_prefixes)
     _nhl = _main_stack_num_layers(model_dir)
     if _nhl is not None and layer_id >= _nhl:
-        prefixes.append(f"mtp.{layer_id - _nhl}.ffn.experts.")
-        prefixes.append(f"mtp.layers.{layer_id - _nhl}.mlp.experts.")
-    gateless = moe_layer_is_gateless(layer)
-    ckpt_names = (
-        {"up": ("up_proj",), "down": ("down_proj",)}
-        if gateless
-        else {
-            "gate": ("w1", "gate_proj"),
-            "up": ("w3", "up_proj"),
-            "down": ("w2", "down_proj"),
-        }
+        mtp_idx = layer_id - _nhl
+        for fam in families:
+            for prefix in (f"mtp.{mtp_idx}.{fam}.", f"mtp.layers.{mtp_idx}.{fam}."):
+                if prefix not in prefixes:
+                    prefixes.append(prefix)
+    gateless = moe_layer_is_gateless(layer) or not getattr(
+        getattr(layer, "moe_config", None), "is_act_and_mul", True
     )
+    ckpt_gate = getattr(layer, "ckpt_gate_proj_name", None) or "gate_proj"
+    ckpt_down = getattr(layer, "ckpt_down_proj_name", None) or "down_proj"
+    ckpt_up = getattr(layer, "ckpt_up_proj_name", None)
+    if gateless:
+        ckpt_names = {
+            "up": tuple(n for n in (ckpt_gate, ckpt_up) if n),
+            "down": (ckpt_down,),
+        }
+    else:
+        ckpt_names = {
+            "gate": (ckpt_gate,),
+            "up": (ckpt_up or "up_proj",),
+            "down": (ckpt_down,),
+        }
+    try:
+        tp_rank, tp_size = _resolve_tp_geometry(layer)
+    except Exception:
+        tp_rank, tp_size = 0, 1
+    if tp_size > 1 and getattr(layer, "_exl3_tp_rotation", 0):
+        tp_rank = (tp_rank + int(layer._exl3_tp_rotation)) % tp_size
+    if getattr(layer, "use_ep", False):
+        tp_rank, tp_size = 0, 1
     shapes: dict[str, dict[int, tuple[int, ...]]] = {
         "gate": {},
         "up": {},
@@ -858,7 +883,13 @@ def _try_prescan_trellis_shapes(
     }
     # MiniMax-M3's text stack lives under language_model.model.* in the VL
     # wrapper's checkpoint; the mtp.* entries keep their historical prefixes.
-    raw_prefixes = ("", "backbone.", "model.language_model.", "model.", "language_model.model.") if "mtp.layers." in base_name or "block_sparse_moe." in base_name else ("", "backbone.", "model.language_model.", "model.")
+    raw_prefixes = (
+        "",
+        "backbone.",
+        "model.language_model.",
+        "model.",
+        "language_model.model.",
+    )
     for local_e in range(int(num_experts)):
         global_e = offset + local_e
         for proj, ckpt_cands in ckpt_names.items():
@@ -893,6 +924,31 @@ def _try_prescan_trellis_shapes(
                 shape = _prescan_shape(model_dir, shard, key)  # _PRESCAN_CACHE
                 if shape is None:
                     return None
+            if tp_size > 1:
+                shard_dim = 1 if proj in ("gate", "up") else 0
+                dim_size = int(shape[shard_dim])
+                align = _moe_tp_align()
+                if align > 0:
+                    if (dim_size * 16) % align:
+                        raise RuntimeError(
+                            "EXL3 aligned MoE TP prescan: dim "
+                            f"{shard_dim} spans {dim_size * 16} columns, not a "
+                            f"multiple of VLLM_EXL3_MOE_TP_ALIGN={align}"
+                        )
+                    _off, length = aligned_tp_split(
+                        dim_size * 16, tp_rank, tp_size, align
+                    )
+                    dim_size = length // 16
+                else:
+                    if dim_size % tp_size:
+                        raise ValueError(
+                            "EXL3 TP shard: dim "
+                            f"{shard_dim} size {dim_size} is not divisible by tp={tp_size}"
+                        )
+                    dim_size = dim_size // tp_size
+                shape_list = list(shape)
+                shape_list[shard_dim] = dim_size
+                shape = tuple(shape_list)
             shapes[proj][local_e] = shape
     return shapes
 
@@ -981,16 +1037,21 @@ def prepare_trellis_arena_plan(
     # ATS zero-copy aliases (VLLM_EXL3_ATS_ALIAS): aliased experts get no CUDA
     # slot at all, so the arena is sized for the resident experts only.
     ats_alias_bytes = 0
+    ats_eids: dict[str, set[int]] = {}
     try:
         from . import ats_alias as _ats
-
-        _n_ats = _ats.install_layer_aliases(layer, dest_device)
-        _al = _ats.layer_aliases(layer) or {}
-        ats_eids = {p: set(m) for p, m in _al.items() if m}
-        ats_alias_bytes = sum(e[2] for m in _al.values() for e in m.values())
-    except Exception as exc:  # never let an optional path break the load
-        logger.error("EXL3 ATS alias install failed (layer continuing resident): %r", exc)
-        ats_eids = {}
+    except ImportError:
+        _ats = None
+    if _ats is not None:
+        try:
+            _n_ats = _ats.install_layer_aliases(layer, dest_device)
+            _al = _ats.layer_aliases(layer) or {}
+            ats_eids = {p: set(m) for p, m in _al.items() if m}
+            ats_alias_bytes = sum(e[2] for m in _al.values() for e in m.values())
+        except Exception as exc:  # never let an optional path break the load
+            logger.error(
+                "EXL3 ATS alias install failed (layer continuing resident): %r", exc
+            )
     stats["ats_alias_experts"] = sum(len(v) for v in ats_eids.values())
     stats["ats_alias_bytes"] = ats_alias_bytes
     for proj, plist in proj_to_plist.items():
@@ -1388,6 +1449,7 @@ def _pack_trellis_arenas(layer: Any) -> dict[str, Any]:
                 new_p.weight_loader = getattr(plist[eid], "weight_loader", None)
                 new_p._exl3_owner = layer
                 plist[eid] = new_p
+                _madv_dontneed_cpu_tensor(src)
                 staging[proj].pop(eid, None)
                 del src
             arenas.append(_arena_parameter(arena))
@@ -1397,14 +1459,14 @@ def _pack_trellis_arenas(layer: Any) -> dict[str, Any]:
             stats["allocations_after"] += 1
             stats["final_bytes"] += int(arena.nbytes)
             # Free host pages for this shape group before the next alloc on UMA.
-            if os.environ.get("EXL3_STAGING_GC", "0") == "1":
+            if os.environ.get("EXL3_STAGING_GC", "1") != "0":
                 gc.collect()
         setattr(layer, proj_to_attr[proj], arenas)
 
     layer._exl3_trellis_staging = {"gate": {}, "up": {}, "down": {}}
-    if os.environ.get("EXL3_STAGING_GC", "0") == "1":
+    if os.environ.get("EXL3_STAGING_GC", "1") != "0":
         gc.collect()
-    if torch.cuda.is_available() and os.environ.get("EXL3_STAGING_GC", "0") == "1":
+    if torch.cuda.is_available() and os.environ.get("EXL3_STAGING_GC", "1") != "0":
         try:
             torch.cuda.empty_cache()
         except Exception:

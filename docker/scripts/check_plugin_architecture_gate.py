@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify model plugins are architecture-gated (positive, foreign, unknown).
 
-Run inside the serving image with a GPU (imports vllm):
+Run inside the serving image (GPU not required; imports vllm):
     python docker/scripts/check_plugin_architecture_gate.py
 """
 

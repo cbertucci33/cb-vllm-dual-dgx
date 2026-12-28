@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from transformers import PreTrainedConfig
+
 # Native pack model type ids, byte-encoded so the internal family name is
 # not published in this repository.
 _PACK_MODEL_TYPE = bytes(
@@ -132,56 +134,37 @@ def _pack_vision_config(vc: dict[str, Any]) -> Any:
     return PreTrainedConfig.from_dict(vision)
 
 
-def _register_pack_config_class() -> Any:
-    cached = globals().get("Mistral5PackConfig")
-    if cached is not None:
-        return cached
+class Mistral5PackConfig(PreTrainedConfig):
+    """Outer config for native-layout Mistral 5 packs."""
 
-    from transformers import PreTrainedConfig
+    model_type = _PACK_MODEL_TYPE
 
-    from vllm_mistral5.config import Mistral5Config
+    def __init__(
+        self,
+        text_config: Any = None,
+        vision_config: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        from vllm_mistral5.config import Mistral5Config
 
-    class Mistral5PackConfig(PreTrainedConfig):
-        """Outer config for native-layout Mistral 5 packs."""
-
-        model_type = _PACK_MODEL_TYPE
-
-        def __init__(
-            self,
-            text_config: Any = None,
-            vision_config: Any = None,
-            **kwargs: Any,
-        ) -> None:
-            if isinstance(text_config, dict):
-                text_config = Mistral5Config.from_dict(
-                    _pack_text_to_mistral5(text_config)
-                )
-                if "tie_word_embeddings" in kwargs:
-                    # The outer pack config records the true tied state; the
-                    # native text block defaults it on unconditionally.
-                    text_config.tie_word_embeddings = bool(
-                        kwargs["tie_word_embeddings"]
-                    )
-            if isinstance(vision_config, dict):
-                vision_config = _pack_vision_config(vision_config)
-            kwargs["architectures"] = ["Mistral5ForConditionalGeneration"]
-            super().__init__(
-                text_config=text_config,
-                vision_config=vision_config,
-                **kwargs,
+        if isinstance(text_config, dict):
+            text_config = Mistral5Config.from_dict(
+                _pack_text_to_mistral5(text_config)
             )
-
-    Mistral5PackConfig.__name__ = "Mistral5PackConfig"
-    Mistral5PackConfig.__qualname__ = "Mistral5PackConfig"
-    globals()["Mistral5PackConfig"] = Mistral5PackConfig
-    return Mistral5PackConfig
-
-
-def __getattr__(name: str) -> Any:
-    """Resolve the dynamically built pack config class for pickle/spawn."""
-    if name == "Mistral5PackConfig":
-        return _register_pack_config_class()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+            if "tie_word_embeddings" in kwargs:
+                # The outer pack config records the true tied state; the
+                # native text block defaults it on unconditionally.
+                text_config.tie_word_embeddings = bool(
+                    kwargs["tie_word_embeddings"]
+                )
+        if isinstance(vision_config, dict):
+            vision_config = _pack_vision_config(vision_config)
+        kwargs["architectures"] = ["Mistral5ForConditionalGeneration"]
+        super().__init__(
+            text_config=text_config,
+            vision_config=vision_config,
+            **kwargs,
+        )
 
 
 def configure_native_pack_mtp_quant(
@@ -233,11 +216,9 @@ def install() -> None:
     if _PACK_MODEL_TYPE in registry:
         return
 
-    config_cls = _register_pack_config_class()
-    configs_mod.Mistral5PackConfig = config_cls  # type: ignore[attr-defined]
+    configs_mod.Mistral5PackConfig = Mistral5PackConfig  # type: ignore[attr-defined]
     registry[_PACK_MODEL_TYPE] = "Mistral5PackConfig"
 
     from transformers import AutoConfig
 
-    config_cls.model_type = _PACK_MODEL_TYPE
-    AutoConfig.register(_PACK_MODEL_TYPE, config_cls, exist_ok=True)
+    AutoConfig.register(_PACK_MODEL_TYPE, Mistral5PackConfig, exist_ok=True)
