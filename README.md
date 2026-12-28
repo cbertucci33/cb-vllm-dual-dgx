@@ -40,8 +40,7 @@ continuously; `main` only moves when a release is cut.
 ## Dependencies
 
 The build recipe is `docker/Dockerfile.v72` (CUDA 13.0.2, torch 2.14.0+cu130,
-FlashInfer 0.7.6.post1 built for SM121a). The pinned stack and target model list
-are in `docs/roadmap-v72.md`.
+FlashInfer 0.7.6.post1 built for SM121a).
 
 ## Serving
 
