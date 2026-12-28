@@ -221,7 +221,7 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
     if has_token_map:
         from vllm.model_executor.layers.draft_vocab import load_draft_token_map
 
-        load_draft_token_map(eagle_model, vllm_config)
+        load_draft_token_map(eagle_model, vllm_config, quantization)
 
     # MTP shares topk_indices_buffer with the target model. We update
     # every module in the draft that holds a buffer reference so that

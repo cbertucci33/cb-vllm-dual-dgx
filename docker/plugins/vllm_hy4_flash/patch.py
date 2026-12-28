@@ -23,7 +23,7 @@ _APPLIED = False
 
 _EXPERT_WEIGHT = re.compile(
     r"(.*)\.experts\.(?:(\d+)\.)?(gate_proj|up_proj|down_proj|gate_up_proj)"
-    r"(\.weight(?:_packed|_scale(?:_inv)?)?|_scale(?:_inv)?)?"
+    r"(\.weight(?:_packed|_scale(?:_inv|_2)?)?|\.input_scale|_scale(?:_inv)?)?"
 )
 _EXL3_EXPERT_WEIGHT = re.compile(
     r"(.*\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)"
@@ -144,12 +144,23 @@ def _patched_load_weights(self, weights) -> set[str]:
                 if not 0 <= index < self.config.num_experts:
                     raise ValueError(f"Expert index out of range: {name}")
                 tensor = value[index] if expert_id is None else value
-                pieces = tensor.chunk(len(projections), dim=-2)
+                # A per-tensor NVFP4 scale is a scalar: one projection takes it all
+                pieces = (
+                    (tensor,)
+                    if len(projections) == 1
+                    else tensor.chunk(len(projections), dim=-2)
+                )
                 for projection, piece in zip(projections, pieces):
                     param_name, mapped_expert, shard = expert_mapping[
                         f"experts.{index}.{projection}."
                     ]
-                    target = f"{prefix}.{param_name}weight{suffix}"
+                    # ModelOpt NVFP4: weight_scale_2 and input_scale per expert
+                    leaf = (
+                        "input_scale"
+                        if suffix == ".input_scale"
+                        else f"weight{suffix}"
+                    )
+                    target = f"{prefix}.{param_name}{leaf}"
                     if target not in parameters:
                         raise ValueError(f"Unknown Flash expert weight: {name}")
                     parameter = parameters[target]
@@ -273,6 +284,48 @@ def _patched_adapt_draft_model_config(cls, spec) -> None:
     DFlySpeculatorConfig.adapt_draft_model_config(spec)
 
 
+def _patched_verify_loaded_parts(self) -> None:
+    for layer_id in self.local_engram_layer_ids:
+        prefix = f"layers.{layer_id - 1}.engram_layer."
+        required = {
+            prefix + "lookup_table",
+            prefix + "multi_head_embedding.embedding.weight",
+        }
+        embedding = self.layers[layer_id - 1].engram_layer.multi_head_embedding
+        if embedding.fp8:
+            required.add(prefix + "multi_head_embedding.embedding.weight_scale_inv")
+        missing = required - self.loaded_parts.keys()
+        if missing:
+            raise ValueError(
+                f"Missing Engram checkpoint weights: {sorted(missing)}"
+            )
+    for name, parts in self.loaded_parts.items():
+        if None in parts:
+            continue
+        module_name, _, leaf = name.rpartition(".")
+        module = self.get_submodule(module_name)
+        expected: set[Any]
+        if leaf.startswith(("w13_", "w2_")):
+            expert_map = module.expert_map_manager.expert_map
+            local_ids = (
+                range(self.config.num_experts)
+                if expert_map is None
+                else (expert_map >= 0).nonzero().flatten().tolist()
+            )
+            shards = ("w1", "w3") if leaf.startswith("w13_") else ("w2",)
+            expected = {(i, s) for i in local_ids for s in shards}
+        elif hasattr(module, "output_sizes"):
+            expected = set(range(len(module.output_sizes)))
+        else:
+            # Engram stacks one checkpoint tensor per parameter row.
+            expected = set(range(getattr(module, leaf).shape[0]))
+        # NVFP4 per-tensor scales (input_scale, weight_scale_2) also load
+        # for experts another expert-parallel rank owns.
+        per_tensor = leaf.endswith(("_input_scale", "_weight_scale_2"))
+        if not (expected <= parts if per_tensor else parts == expected):
+            raise ValueError(f"Incomplete Flash checkpoint shards: {name}")
+
+
 def apply() -> None:
     global _APPLIED
     if _APPLIED:
@@ -283,6 +336,7 @@ def apply() -> None:
     from vllm.models.hy_v4_flash.common.model import HYV4FlashModelMixin
 
     HYV4FlashModelMixin.load_weights = _patched_load_weights
+    HYV4FlashModelMixin.verify_loaded_parts = _patched_verify_loaded_parts
     HYV4DFlySpeculatorConfig.adapt_draft_model_config = classmethod(
         _patched_adapt_draft_model_config
     )

@@ -22,7 +22,7 @@ verifies with its full head, so only the acceptance length can change.
 
 import json
 from collections.abc import Callable, Iterable, Iterator
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -1028,7 +1028,9 @@ class DraftVocab:
         return out
 
 
-def load_draft_token_map(model: nn.Module, vllm_config: "VllmConfig") -> None:
+def load_draft_token_map(
+    model: nn.Module, vllm_config: "VllmConfig", quantization: Any = None
+) -> None:
     """Restrict a drafter's `DraftVocab` to `speculative_config.draft_token_map`.
 
     EOS ids of the target are always included.
@@ -1064,7 +1066,7 @@ def load_draft_token_map(model: nn.Module, vllm_config: "VllmConfig") -> None:
         model.lm_head,
         load_draft_token_ids(spec.draft_token_map, eos_ids),
         spec.draft_token_map_dynamic_rows,
-        spec.draft_lm_head_quantization,
+        quantization if quantization is not None else spec.draft_lm_head_quantization,
     )
     if isinstance(draft_vocab.rows, ParallelLMHead):
         # A submodule, so that refresh_quantized_lm_heads re-derives it from

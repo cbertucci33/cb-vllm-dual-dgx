@@ -336,7 +336,7 @@ def _quantize_copy(
     if isinstance(selection, torch.Tensor):
         weight = weight.index_select(0, selection)
     else:
-        weight = weight[: head.weight.shape[0]]
+        weight = weight[:rows]
     if weight.shape[0] < head.weight.shape[0]:
         weight = F.pad(weight, (0, 0, 0, head.weight.shape[0] - weight.shape[0]))
     head.weight = torch.nn.Parameter(weight, requires_grad=False)
