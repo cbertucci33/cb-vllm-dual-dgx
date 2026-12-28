@@ -59,6 +59,8 @@ include = ["vllm*"]
 "vllm/third_party/**" = ["ALL"]
 # Verbatim copies of third-party (eugr) build patch scripts.
 "docker/patches/eugr/**" = ["ALL"]
+# Vendored ERNIE plugin source (verbatim from the vllm-ernie plugin repo).
+"docker/plugins/vllm_ernie/**" = ["ALL"]
 # Vendored upstream Mistral 5 model code (imports rewritten to the plugin).
 "docker/plugins/vllm_mistral5/src/vllm_mistral5/models/**" = ["ALL"]
 "docker/plugins/vllm_mistral5/src/vllm_mistral5/experts/**" = ["ALL"]

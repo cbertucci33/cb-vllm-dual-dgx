@@ -82,6 +82,10 @@ RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps 
 COPY docker/plugins/vllm_glm5next_fix /opt/plugins/vllm_glm5next_fix
 RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps /opt/plugins/vllm_glm5next_fix
 
+# ERNIE 5.5 model plugin (vllm.general_plugins entry point; core stays upstream)
+COPY docker/plugins/vllm_ernie /opt/plugins/vllm_ernie
+RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps /opt/plugins/vllm_ernie
+
 # smoke: imports, arch, b12x presence
 RUN /opt/venv/bin/python - <<'PY'
 import torch, vllm, flashinfer, importlib.util
