@@ -30,6 +30,25 @@ PLUGINS = {
             "print('PATCHED', getattr(p, '_APPLIED', False))"
         ),
     ),
+    "vllm_hy4_flash": (
+        {"model_types": ["hy_v4_flash"], "architectures": ["HYV4FlashForCausalLM"]},
+        (
+            "from vllm_hy4_flash import register; register(); "
+            "import vllm_hy4_flash.patch as p; "
+            "print('PATCHED', getattr(p, '_APPLIED', False))"
+        ),
+    ),
+    "vllm_ling_3_2_air": (
+        {
+            "model_types": ["bailing_moe_v3"],
+            "architectures": ["BailingMoeV3ForCausalLM"],
+        },
+        (
+            "from vllm_ling_3_2_air import register; register(); "
+            "import vllm_ling_3_2_air.patch as p; "
+            "print('PATCHED', getattr(p, '_APPLIED', False))"
+        ),
+    ),
     "vllm_ernie": (
         {
             "model_types": ["ernie5_5_moe"],

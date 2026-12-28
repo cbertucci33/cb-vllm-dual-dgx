@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-hy4-flash"
+version = "0.1.0"
+description = "vLLM model plugin: vllm-hy4-flash"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+
+[project.entry-points."vllm.general_plugins"]
+vllm-hy4-flash = "vllm_hy4_flash:register"
+
+[tool.setuptools]
+packages = ["vllm_hy4_flash"]
+package-dir = {"vllm_hy4_flash" = "."}
+

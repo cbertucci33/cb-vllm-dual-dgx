@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-ling-3-2-air"
+version = "0.1.0"
+description = "vLLM model plugin: vllm-ling-3-2-air"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+
+[project.entry-points."vllm.general_plugins"]
+vllm-ling-3-2-air = "vllm_ling_3_2_air:register"
+
+[tool.setuptools]
+packages = ["vllm_ling_3_2_air"]
+package-dir = {"vllm_ling_3_2_air" = "."}
+

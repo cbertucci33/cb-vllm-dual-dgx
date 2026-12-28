@@ -93,6 +93,14 @@ RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps 
 COPY docker/plugins/vllm_ernie /opt/plugins/vllm_ernie
 RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps /opt/plugins/vllm_ernie
 
+# Hy4 Flash model plugin (vllm.general_plugins entry point; architecture-gated)
+COPY docker/plugins/vllm_hy4_flash /opt/plugins/vllm_hy4_flash
+RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps /opt/plugins/vllm_hy4_flash
+
+# Ling 3.2 Air model plugin (vllm.general_plugins entry point; architecture-gated)
+COPY docker/plugins/vllm_ling_3_2_air /opt/plugins/vllm_ling_3_2_air
+RUN uv pip install --python /opt/venv/bin/python --no-build-isolation --no-deps /opt/plugins/vllm_ling_3_2_air
+
 # smoke: imports, arch, b12x presence
 RUN /opt/venv/bin/python - <<'PY'
 import torch, vllm, flashinfer, importlib.util
@@ -100,6 +108,7 @@ print("torch", torch.__version__)
 print("vllm", vllm.__version__)
 print("flashinfer", flashinfer.__version__)
 import vllm_mistral5, vllm_exl3, vllm_glm5next_fix, vllm_ernie  # noqa: F401
+import vllm_hy4_flash, vllm_ling_3_2_air  # noqa: F401
 from importlib.metadata import entry_points
 print("plugins:", sorted(ep.value for ep in entry_points(group="vllm.general_plugins")))
 print("b12x package:", importlib.util.find_spec("b12x") is not None)
